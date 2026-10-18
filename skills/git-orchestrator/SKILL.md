@@ -32,7 +32,12 @@ branch name alone. Respect clarification and blocked actions without retrying
 creation blindly. Check for overlapping edits before a new independent task.
 
 Default `--agent none` selects/creates a worktree only. It does not dispatch a worker
-or authorize implementation by the coordinator. Explicitly dispatch an authorized
+or authorize implementation by the coordinator. Before starting a new implementation
+task (when the user has not already specified solo vs orchestration), ask the user to
+choose between **① 빠른 단독 구현 (단일 에이전트)** and **② 심층 오케스트레이션 구현
+(총괄 + 구현 + 독립 검토)**, placing `(Recommended)` on whichever matches the task's
+complexity and risk (`/Users/koldeumaegmini/.claude/rules/implementation-mode-gate.md`).
+Explicitly dispatch an authorized
 independent worker and verify its exact path under the repository instructions.
 For registered work use `task resume PROJECT ID --agent codex|claude` to verify and
 switch to one existing worker, or create one only when no terminal exists.

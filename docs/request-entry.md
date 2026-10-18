@@ -92,6 +92,11 @@ AWO_PROJECTS_FILE=/absolute/path/to/projects.yaml /absolute/path/to/bin/awo \
 읽기 쉬운 이름을 원하면 `--task`로 ASCII slug를 지정한다.
 `request`의 기본 `--agent none`은 작업폴더만 선택/생성한다. 거점은 반환 경로로
 이동해 직접 구현하지 않는다. 승인된 독립 워커에 `--agent codex|claude`를 명시한다.
+새 구현 작업을 시작할 때 사용자가 구현 방식을 아직 지정하지 않았다면(`"그냥 바로 해줘"` vs
+`"개발팀 출동"` / `"오케스트레이션 개발"`), 실제 코드 수정이나 워커 배정에 들어가기 전에
+작업 복잡도에 맞는 추천(`(Recommended)`)과 함께 **① 빠른 단독 구현 (단일 에이전트)** 과
+**② 심층 오케스트레이션 구현 (총괄 + 구현 + 독립 검토)** 중 어떤 방식으로 진행할지 먼저 묻는다
+(`/Users/koldeumaegmini/.claude/rules/implementation-mode-gate.md`).
 재사용에서 agent를 명시하면 기존 start의 보수적인 연결 검사를 거친다. 정확한 기존 창으로
 전환하려면 stable ID를 확인하고 `task resume PROJECT ID --agent codex`를 쓴다.
 
@@ -118,6 +123,8 @@ docs/request-entry.md와 skills/git-orchestrator/SKILL.md를 읽는다.
 대상 또는 구체적 목표가 불명확할 때만 질문한다.
 awo request로 기존 목표·worktree·변경 파일을 확인한다.
 동일 목표는 기존 worktree를 재사용한다. 독립 목표만 --apply로 생성한다.
+새 구현 작업에서 사용자가 구현 방식(단독 vs 오케스트레이션)을 아직 지정하지 않았다면,
+구현 전에 복잡도 기반 추천과 함께 빠른 단독 구현 / 심층 오케스트레이션 구현 선택지를 먼저 묻는다.
 main은 배분 거점으로 유지하며, 실제 코드는 정확한 경로에 연결된 독립 워커만 수정한다.
 외부 저장소 작업에는 그 저장소의 AGENTS.md를 적용한다.
 카카오 작업에서는 기존 읽기 전용 검토 규칙과 요청의 범위를 확인한다.

@@ -13,6 +13,8 @@
 같은 목표는 stable ID와 기존 경로를 재사용한다. 독립 목표만 새 worktree를 사용한다.
 `request --apply --agent codex|claude`는 사용자가 승인한 독립 워커 배분에만 쓴다.
 `--agent none`은 폴더 선택/생성만 수행한다. 거점은 직접 구현하지 않는다.
+새 구현 작업을 시작할 때 사용자가 구현 방식(단독 vs 오케스트레이션)을 아직 지정하지 않았다면,
+구현 전에 작업 복잡도에 따른 `(Recommended)` 추천과 함께 ① 빠른 단독 구현 / ② 심층 오케스트레이션 구현 선택지를 먼저 묻는다(`/Users/koldeumaegmini/.claude/rules/implementation-mode-gate.md`).
 생성/세션 연결/턴 시작을 구별해서 보고한다. 세션 연결은 작업 완료 증거가 아니다.
 `task resume KEY ID --agent codex|claude`는 검증된 기존 창으로 전환하거나,
 정확한 경로에 세션이 없을 때만 새 독립 워커를 시작한다. unknown/복수 세션은 확인한다.
