@@ -126,6 +126,20 @@ else:
         self.assertEqual(self.report('--project', 'missing')['action'], 'needs_project')
         self.assertFalse(self.calls.exists())
 
+    def test_more_specific_project_wins_over_its_shorter_alias(self):
+        # gitbap's 깃밥 is the start of gitbap-studio's names; a request that also names the studio's own
+        # words goes to the studio, a plain 깃밥 request stays with gitbap (registry 2026-10-21).
+        self.config.write_text(f'projects:\n  gitbap:\n    path: "{self.repo}"\n'
+                               '    aliases: "깃밥|gitbap|깃메시"\n'
+                               f'  gitbap-studio:\n    path: "{self.repo}"\n'
+                               '    aliases: "깃밥 스튜디오|깃밥쿠커|레포 밥상|PRO+ 영상|깃밥 웹툰|gitbap-studio"\n')
+        for text, project in [('AWO 깃밥쿠커 새 편', 'gitbap-studio'), ('AWO 깃밥 웹툰 시즌3', 'gitbap-studio'),
+                              ('AWO 깃밥 PRO+ 영상', 'gitbap-studio'), ('AWO gitbap-studio 문서 고쳐줘', 'gitbap-studio'),
+                              ('AWO 깃밥 사이트 고쳐줘', 'gitbap')]:
+            with self.subTest(text=text):
+                self.assertEqual(self.report(text=text).get('project'), project)
+        self.assertFalse(self.calls.exists())
+
     def test_existing_unregistered_work_requires_inspection_and_can_be_adopted(self):
         wt = self.root / 'existing'
         self.git('worktree', 'add', '-b', 'existing', str(wt))

@@ -43,15 +43,22 @@ def resolve(text, projects, explicit=None):
     if explicit is not None:
         return [explicit] if explicit in projects else []
     text = normalize(text)
-    matches = []
+    names, hits = {}, {}
     for key, fields in projects.items():
-        names = [key, *fields['aliases'].split('|')]
         # AWO is the command prefix, so it must not also select the AWO repo.
-        names = [normalize(n) for n in names if normalize(n) not in ('', 'awo')]
-        if any(re.search(r'(?<!\w)' + re.escape(n) + r'(?![a-zA-Z0-9_])', text)
-               for n in names):
-            matches.append(key)
-    return matches
+        names[key] = [normalize(n) for n in [key, *fields['aliases'].split('|')]
+                      if normalize(n) not in ('', 'awo')]
+        hits[key] = [n for n in names[key]
+                     if re.search(r'(?<!\w)' + re.escape(n) + r'(?![a-zA-Z0-9_])', text)]
+    matches = [key for key in projects if hits[key]]
+    # A project matched only through words that are part of another matched project's longer
+    # names (깃밥 in 깃밥쿠커 / 깃밥 웹툰) yields to that project when it also matched on its own words;
+    # the same alias in two projects stays ambiguous.
+    specific = [key for key in matches if not any(
+        other != key and set(hits[other]) - set(hits[key])
+        and all(any(h != n and h in n for n in names[other]) for h in hits[key])
+        for other in matches)]
+    return specific or matches
 
 
 def in_progress(path):
