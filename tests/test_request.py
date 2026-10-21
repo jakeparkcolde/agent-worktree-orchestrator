@@ -4,10 +4,20 @@ import fcntl
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+# 깃밥 requests: studio words go to gitbap-studio, plain 깃밥 stays with gitbap (registry 2026-10-21; final studio
+# review S4 added the spaced, joined and spelled-out forms the first fix missed).
+GITBAP_ROUTES = [('깃밥쿠커 새 편', 'gitbap-studio'), ('깃밥 웹툰 시즌3', 'gitbap-studio'), ('깃밥 PRO+ 영상', 'gitbap-studio'),
+                 ('gitbap-studio 문서 고쳐줘', 'gitbap-studio'), ('깃밥 쿠커 새 편', 'gitbap-studio'),
+                 ('깃밥 쿠커 영상', 'gitbap-studio'), ('깃밥 프로플러스 영상', 'gitbap-studio'), ('깃밥웹툰 시즌3', 'gitbap-studio'),
+                 ('깃밥 손그림 화이트보드 영상', 'gitbap-studio'), ('쿠커 영상 만들어줘', 'gitbap-studio'),
+                 ('깃밥 사이트 고쳐줘', 'gitbap'), ('깃밥 블로그 글 써줘', 'gitbap'), ('깃밥 사이트 버그 고쳐줘', 'gitbap'),
+                 ('깃밥 결제 오류', 'gitbap')]
 
 
 class RequestTests(unittest.TestCase):
@@ -132,13 +142,22 @@ else:
         self.config.write_text(f'projects:\n  gitbap:\n    path: "{self.repo}"\n'
                                '    aliases: "깃밥|gitbap|깃메시"\n'
                                f'  gitbap-studio:\n    path: "{self.repo}"\n'
-                               '    aliases: "깃밥 스튜디오|깃밥쿠커|레포 밥상|PRO+ 영상|깃밥 웹툰|gitbap-studio"\n')
-        for text, project in [('AWO 깃밥쿠커 새 편', 'gitbap-studio'), ('AWO 깃밥 웹툰 시즌3', 'gitbap-studio'),
-                              ('AWO 깃밥 PRO+ 영상', 'gitbap-studio'), ('AWO gitbap-studio 문서 고쳐줘', 'gitbap-studio'),
-                              ('AWO 깃밥 사이트 고쳐줘', 'gitbap')]:
+                               '    aliases: "깃밥 스튜디오|깃밥쿠커|깃밥 쿠커|쿠커 영상|레포 밥상|PRO+ 영상|프로플러스|손그림 화이트보드|깃밥 웹툰|깃밥웹툰|gitbap-studio"\n')
+        for text, project in GITBAP_ROUTES:
             with self.subTest(text=text):
-                self.assertEqual(self.report(text=text).get('project'), project)
+                self.assertEqual(self.report(text='AWO ' + text).get('project'), project)
         self.assertFalse(self.calls.exists())
+
+    @unittest.skipUnless((ROOT / 'projects.yaml').is_file(), 'live registry not present (projects.yaml is git-ignored)')
+    def test_live_registry_routes_gitbap_requests(self):
+        # The live registry is what resolve() really reads; the fixture above only mirrors it.
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        import awo_request
+        with patch.dict(os.environ, {'AWO_PROJECTS_FILE': str(ROOT / 'projects.yaml')}):
+            projects = awo_request.registry()
+        for text, project in GITBAP_ROUTES:
+            with self.subTest(text=text):
+                self.assertEqual(awo_request.resolve(text, projects), [project])
 
     def test_existing_unregistered_work_requires_inspection_and_can_be_adopted(self):
         wt = self.root / 'existing'
