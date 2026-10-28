@@ -14,6 +14,24 @@ Cleanup is a preview by default. Applying cleanup requires a selected
 `--worktree` or explicit `--all-safe`, and every selected worktree is still
 subject to safety checks. Branch history is retained.
 
+## Temporary limits do not relax safety
+
+A user-authorized orchestration goal may use a minimal temporary project limit
+only after the responsible Run records the goal, authorization, original and
+temporary limits, reason, restoration checkpoint and owner. Follow the
+[capacity procedure](request-entry.md#temporary-orchestration-capacity), then
+create through official AWO flows. Read-only review needs no extra worktree.
+Never bypass `max_worktrees`, permanently increase it, or automatically change
+global settings. Restore and verify the original limit at the recorded checkpoint,
+including cancellation or dispatch failure; record unresolved restoration and
+handoff if interrupted. Coordinate overlapping Runs before changing their limit.
+
+Completion and restoration authorize neither merging nor removal. Preview cleanup
+at close-out and apply only to authorized, explicitly selected targets that pass
+all existing gates. Preserve in-use worktrees and record every deferred path and
+reason. If preserved work leaves the count above the restored limit, record that
+state and block additional creation; never force removal to meet the limit.
+
 ## Cleanup gates
 
 - Preserve the primary checkout and protected or recently active worktrees.
