@@ -81,6 +81,30 @@ Only create stacked/child work when the new task genuinely requires an unmerged 
 9. inspect likely file overlap
 10. preview cleanup if at limit; apply only with explicit authorized selection
 
+## Temporary capacity for approved orchestration
+
+Follow [the capacity procedure](../../docs/request-entry.md#temporary-orchestration-capacity).
+Choosing orchestration alone does not authorize raising `max_worktrees`: the user
+must authorize temporary extra worktrees for this goal. Inspect reuse and cleanup
+first; read-only independent review requires no extra worktree. Before any change,
+record the goal and authorization, config path/project key, original and temporary
+limits, reason/minimal extra count, restoration checkpoint and responsible
+Run/coordinator in that Run. Coordinate with any Run already using temporary capacity.
+
+Temporarily change only the authorized project's limit by the minimum necessary,
+verify it, then use official AWO request/start/task start. Never bypass the limit
+with direct Git/Orca creation, permanently raise it or automatically change global
+settings. The responsible coordinator restores and verifies the original limit at
+the recorded checkpoint, including cancellation/dispatch failure; interruptions
+require a durable pending-restoration handoff. Do not overwrite another Run's change.
+
+At close-out preview official cleanup and apply only to explicitly selected,
+authorized safe targets. Completion is neither deletion nor merge permission.
+Preserve unmerged/unique/dirty/artifact-bearing/in-use or otherwise protected
+worktrees and record deferred paths/reasons, restoration result and remaining
+count in the Run. Restoration does not depend on deletion: preserve excess
+worktrees and block new creation while over the restored limit.
+
 ## Coordinator and independent worker handoff
 
 Keep the primary checkout as the coordinator's dispatch context. Its role is

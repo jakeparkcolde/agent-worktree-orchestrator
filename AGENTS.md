@@ -20,7 +20,7 @@ The user's goal is product work. Git/worktree lifecycle management should be han
 5. `--no-parent` controls Orca lineage; it does not select the Git base.
 6. Set/use the configured repo `base_ref` for independent work.
 7. Do not create speculative worktrees for future tasks.
-8. Respect `max_worktrees`.
+8. Respect `max_worktrees`; temporary capacity requires the scoped authorization and Run record below.
 9. Before creating a new worktree, inspect existing worktrees for overlap and cleanup candidates.
 10. Do not auto-delete dirty, unpushed, unique, or unmerged work.
 
@@ -70,6 +70,25 @@ Before work:
 7. reuse same-goal worktree if present
 8. detect overlap on shared files
 9. create a new worktree only when needed
+
+## Temporary orchestration capacity
+
+Only when the user has authorized extra worktrees for a specific orchestration
+goal may the coordinator temporarily adjust that project's `max_worktrees`.
+Before changing it, record the goal, authorization, original and temporary limits,
+reason, restoration checkpoint and responsible Run/coordinator in that Run.
+Inspect reuse and safe cleanup first; read-only review needs no extra worktree.
+Use the smallest necessary increase, then create through official AWO flows
+(`request`/`start`/`task start`), never direct Git/Orca creation to bypass the cap.
+Do not permanently raise limits or automatically change global settings.
+
+At the recorded checkpoint (including cancellation or failed dispatch), the
+responsible coordinator restores and verifies the original limit, previews
+cleanup, and applies official cleanup only to explicitly selected, authorized,
+safe targets. Preserve and record deferred worktrees, including those still in
+use; restoring the limit does not require deleting them. Completion grants
+neither deletion nor merge permission. Record restoration, cleanup results and
+remaining count in the Run; see [the full procedure](docs/request-entry.md#temporary-orchestration-capacity).
 
 ## Independent task
 
