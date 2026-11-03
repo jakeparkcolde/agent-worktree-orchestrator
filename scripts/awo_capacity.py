@@ -89,8 +89,7 @@ def read(repo):
         raise RuntimeError('capacity record is invalid; preserve it for inspection')
 
 
-def save(repo, state):
-    file = state_file(repo)
+def durable_save(file, state):
     file.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=file.parent, prefix='.capacity-')
     try:
@@ -107,6 +106,136 @@ def save(repo, state):
     finally:
         if os.path.exists(name):
             os.unlink(name)
+
+
+def save(repo, state):
+    durable_save(state_file(repo), state)
+
+
+def emit(event):
+    p = subprocess.run(['orca', 'orchestration', 'send', '--to', 'run:' + event['run'],
+                        '--type', 'status', '--subject', 'AWO capacity ' + event['action'],
+                        '--body', json.dumps(event, ensure_ascii=False, sort_keys=True),
+                        '--retry-request', event['id'], '--json'], capture_output=True, text=True, timeout=20)
+    if p.returncode:
+        raise RuntimeError('Run audit delivery failed; use capacity sync to retry')
+    try:
+        response = json.loads(p.stdout)
+        if response.get('ok') is not True:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise RuntimeError('Run audit delivery unverified; use capacity sync to retry')
+
+
+def record_decision(repo, state, caller, action, details):
+    event = {'id': str(uuid.uuid4()), 'run': caller['run'], 'actor': caller,
+             'project': state['project'], 'action': action,
+             'at': datetime.now(timezone.utc).isoformat(), 'details': details, 'delivered': False}
+    state.setdefault('audit', []).append(event)
+    save(repo, state)
+    flush_audit(repo, state)
+
+
+def flush_audit(repo, state):
+    failed = False
+    for event in state.get('audit', []):
+        if not event.get('delivered'):
+            try:
+                emit(event)
+                event['delivered'] = True
+                save(repo, state)
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                failed = True
+    if failed:
+        raise RuntimeError('capacity state was saved but Run audit delivery is pending; use capacity sync')
+
+
+def worker_evidence(run_id):
+    """Enumerate the full Run; unverifiable liveness is not inactivity."""
+    p = subprocess.run(['orca', 'orchestration', 'run-show', '--id', run_id, '--json'],
+                       capture_output=True, text=True, timeout=30)
+    try:
+        show = json.loads(p.stdout)
+        result = show['result']
+        run, removed = result['run'], result['removedWork']
+        if (p.returncode or show.get('ok') is not True or run['id'] != run_id
+                or removed['coverage'] != 'complete' or removed['activeWorkersAtRemoval'] != 0
+                or datetime.fromisoformat(removed['recordedSince'].replace('Z', '+00:00'))
+                > datetime.fromisoformat(run['created_at'].replace('Z', '+00:00'))):
+            raise ValueError()
+    except (ValueError, TypeError, KeyError):
+        raise RuntimeError('prior Run cannot be verified; preserve capacity state')
+    items, cursor, seen = [], None, set()
+    while True:
+        argv = ['orca', 'orchestration', 'worker-list', '--run', run_id, '--include-remote', '--json']
+        if cursor:
+            argv += ['--cursor', cursor]
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        if p.returncode:
+            raise RuntimeError('worker listing unavailable; preserve capacity state')
+        try:
+            data = json.loads(p.stdout)
+            result = data['result']
+            page, scope, workers = result['page'], result['scope'], result['workers']
+            if (data.get('ok') is not True or scope.get('run') != run_id
+                    or not isinstance(workers, list) or not isinstance(page.get('hasMore'), bool)
+                    or not isinstance(page.get('total'), int)):
+                raise ValueError()
+            for worker in workers:
+                verdict = worker['projection']['liveness']['verdict']
+                workspace = worker['projection']['workspace']['id']
+                dispatch = worker['dispatchId']
+                if (verdict not in ('live', 'exited') or worker.get('runId') != run_id
+                        or not isinstance(workspace, str) or not workspace
+                        or not isinstance(dispatch, str) or not dispatch
+                        or any(row['dispatch'] == dispatch for row in items)
+                        or (verdict == 'live' and worker['projection']['evidence']['liveStatus'] != 'fresh')):
+                    raise ValueError()
+                items.append({'dispatch': dispatch, 'verdict': verdict, 'workspace': workspace})
+            if not page['hasMore']:
+                if len(items) != page['total']:
+                    raise ValueError()
+                return items
+            cursor = page.get('nextCursor')
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                raise ValueError()
+            seen.add(cursor)
+        except (ValueError, TypeError, KeyError):
+            raise RuntimeError('worker listing incomplete or liveness unverifiable; preserve capacity state')
+
+
+def reconcile_absent(repo, state, workers):
+    reservation = state.get('reservation')
+    if not reservation or reservation.get('phase') != 'prepared':
+        raise RuntimeError('creation may have been submitted; absence is not proof of completion')
+    file = folder(repo) / 'dispatch.json'
+    try:
+        intent = json.loads(file.read_text())
+        before = reservation['before']
+        if (not isinstance(before, list) or not before or not all(isinstance(p, str) for p in before)
+                or len(set(before)) != len(before) or not all(Path(p).is_absolute() for p in before)
+                or intent.get('schema_version') != 1
+                or intent.get('task') != reservation['task'] or intent.get('path') is not None
+                or not isinstance(intent.get('receipt', {}), dict)
+                or intent.get('receipt', {}).get('path') is not None
+                or intent.get('state') not in ('pending', 'unverified', 'reconciled')):
+            raise ValueError()
+        rows = records(repo)
+        if sorted(r['worktree'] for r in rows) != sorted(before):
+            raise ValueError()
+        if any(r.get('branch', '').split('/')[-1] == reservation['task'] for r in rows):
+            raise ValueError()
+        if any(str(w['workspace']).split('::')[-1].rstrip('/').split('/')[-1] == reservation['task'] for w in workers):
+            raise ValueError()
+    except (OSError, ValueError, TypeError, KeyError):
+        raise RuntimeError('creation absence cannot be established; preserve the reservation')
+    evidence = {'reservation': reservation, 'worktrees': before, 'workers': workers,
+                'checked_at': datetime.now(timezone.utc).isoformat(), 'result': 'not_submitted'}
+    intent.update(state='reconciled', registration_pending=False, path=None, capacity_absence=evidence)
+    durable_save(file, intent)
+    state.setdefault('absent', []).append(evidence)
+    state['reservation'] = None
+    return evidence
 
 
 def active_limit(project, repo, base_limit, count):
@@ -144,10 +273,21 @@ def reserve(project, repo, base_limit, rows, task):
         raise RuntimeError('Worktree limit reached')
     state = read(repo)
     token = uuid.uuid4().hex
-    state['reservation'] = {'id': token, 'task': task, 'before': [r['worktree'] for r in rows],
+    state['reservation'] = {'id': token, 'task': task, 'before': [r['worktree'] for r in rows], 'phase': 'prepared',
                             'at': datetime.now(timezone.utc).isoformat()}
     save(repo, state)
     return token
+
+
+def mark_submitted(repo, token):
+    if token is None:
+        return
+    state = read(repo)
+    reservation = state.get('reservation') if state else None
+    if not reservation or reservation.get('id') != token or reservation.get('phase') != 'prepared':
+        raise RuntimeError('capacity reservation changed; inspect before retry')
+    reservation['phase'] = 'submitted'
+    save(repo, state)
 
 
 def complete(repo, token, path):
@@ -175,8 +315,13 @@ def main():
     release.add_argument('project')
     reconcile = sub.add_parser('reconcile')
     reconcile.add_argument('project')
+    reconcile.add_argument('--absent', action='store_true', help='recover a durably unsubmitted creation')
     rebind = sub.add_parser('rebind')
     rebind.add_argument('project')
+    recover = sub.add_parser('recover')
+    recover.add_argument('project')
+    sync = sub.add_parser('sync')
+    sync.add_argument('project')
     status = sub.add_parser('status')
     status.add_argument('project')
     args = parser.parse_args()
@@ -191,7 +336,16 @@ def main():
     with project_lock(repo):
         caller = owner()
         state = read(repo)
+        details = {}
+        if args.action == 'sync':
+            if not state:
+                raise RuntimeError('no capacity record to sync')
+            flush_audit(repo, state)
+            print(json.dumps(state, ensure_ascii=False, indent=2))
+            return
         if args.action == 'grant':
+            if state:
+                flush_audit(repo, state)
             if (args.extra < 1 or not 0 < args.hours <= 24 or not args.goal.strip()
                     or not args.reason.strip() or not args.checkpoint.strip()):
                 raise RuntimeError('grant requires positive extra, goal, reason, checkpoint, and 0 < hours <= 24')
@@ -206,18 +360,50 @@ def main():
                      'checkpoint': args.checkpoint, 'created': datetime.now(timezone.utc).isoformat(),
                      'expires': (datetime.now(timezone.utc) + timedelta(hours=args.hours)).isoformat(),
                      'reservation': None, 'completed': [], 'previous': state}
+            details = {'goal': args.goal, 'reason': args.reason, 'checkpoint': args.checkpoint,
+                       'base_limit': base, 'limit': state['limit'], 'expires': state['expires']}
         elif args.action == 'rebind':
             if (not state or state['status'] != 'active' or state['project'] != args.project
                     or any(state['owner'].get(k) != caller.get(k) for k in ('run', 'host', 'host_id'))):
                 raise RuntimeError('only the same Run on the same host may rebind its lease')
             state.setdefault('owner_history', []).append(state['owner'])
             state['owner'] = caller
+            details = {'previous_owner': state['owner_history'][-1]}
+        elif args.action == 'recover':
+            if (not state or state['status'] != 'active' or state['project'] != args.project
+                    or state['owner']['run'] == caller['run']
+                    or any(state['owner'].get(k) != caller.get(k) for k in ('host', 'host_id'))
+                    or datetime.fromisoformat(state['expires']) > datetime.now(timezone.utc)):
+                raise RuntimeError('recovery requires an expired lease from a different Run on the same host')
+            workers = worker_evidence(state['owner']['run'])
+            if state.get('reservation'):
+                evidence = reconcile_absent(repo, state, workers)
+            else:
+                if pending(repo):
+                    raise RuntimeError('unverified dispatch must be reconciled before recovery')
+                evidence = None
+            state['status'] = 'released'
+            state['released'] = datetime.now(timezone.utc).isoformat()
+            state['config_at_release'] = list(fingerprint())
+            state['remaining_worktrees'] = len(records(repo))
+            details = {'previous_owner': state['owner'], 'workers': workers, 'absence': evidence,
+                       'remaining_worktrees': state['remaining_worktrees']}
+            state['recovery'] = {'by': caller, 'at': state['released'], **details}
         elif args.action == 'reconcile':
             if not state or state['status'] != 'active' or state['project'] != args.project or state['owner'] != caller:
                 raise RuntimeError('only the owning Run may reconcile its lease')
             reservation = state.get('reservation')
             if not reservation:
                 raise RuntimeError('no capacity reservation requires reconciliation')
+            if args.absent:
+                workers = worker_evidence(state['owner']['run'])
+                details = {'absence': reconcile_absent(repo, state, workers)}
+            else:
+                details = None
+            if details is not None:
+                record_decision(repo, state, caller, 'reconcile', details)
+                print(json.dumps(state, ensure_ascii=False, indent=2))
+                return
             intent_file = folder(repo) / 'dispatch.json'
             try:
                 intent = json.loads(intent_file.read_text())
@@ -231,8 +417,9 @@ def main():
             branch = validate_worktree(repo, Path(path))
             if branch.split('/')[-1] != reservation['task']:
                 raise RuntimeError('reconciled branch does not match the reservation')
-            complete(repo, reservation['id'], path)
-            state = read(repo)
+            state.setdefault('completed', []).append({'reservation': reservation, 'path': path})
+            state['reservation'] = None
+            details = {'path': path, 'reservation': reservation}
         else:
             if not state or state['status'] != 'active' or state['project'] != args.project or state['owner'] != caller:
                 raise RuntimeError('only the owning Run may release its active lease')
@@ -242,7 +429,9 @@ def main():
             state['released'] = datetime.now(timezone.utc).isoformat()
             state['config_at_release'] = list(fingerprint())
             state['remaining_worktrees'] = len(records(repo))
-        save(repo, state)
+            details = {'remaining_worktrees': state['remaining_worktrees'],
+                       'config_at_release': state['config_at_release']}
+        record_decision(repo, state, caller, args.action, details)
         print(json.dumps(state, ensure_ascii=False, indent=2))
 
 

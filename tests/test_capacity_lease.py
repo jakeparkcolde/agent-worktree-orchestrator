@@ -50,6 +50,9 @@ class CapacityTests(unittest.TestCase):
         self.identity = patch.object(cap, 'owner', return_value=self.caller)
         self.identity.start()
         self.addCleanup(self.identity.stop)
+        self.audit = patch.object(cap, 'emit')
+        self.audit.start()
+        self.addCleanup(self.audit.stop)
         self.original_run = subprocess.run
 
     def command(self, *args):
@@ -228,6 +231,129 @@ class CapacityTests(unittest.TestCase):
         self.command('reconcile', 'sample')
         self.assertIsNone(cap.read(self.repo)['reservation'])
         self.command('release', 'sample')
+
+    def test_prepared_creation_absence_reconciles_without_a_folder(self):
+        self.grant()
+        with patch.object(cap, 'mark_submitted', side_effect=RuntimeError('simulated crash')):
+            with self.assertRaisesRegex(RuntimeError, 'simulated crash'):
+                self.launch('not-sent')
+        self.assertEqual(cap.read(self.repo)['reservation']['phase'], 'prepared')
+        with patch.object(cap, 'worker_evidence', return_value=[]):
+            self.command('reconcile', 'sample', '--absent')
+        self.assertIsNone(cap.read(self.repo)['reservation'])
+        intent = json.loads((self.repo / '.git/awo/dispatch.json').read_text())
+        self.assertEqual(intent['state'], 'reconciled')
+        self.assertEqual(intent['capacity_absence']['result'], 'not_submitted')
+        _, code = self.launch('next-task')
+        self.assertEqual(code, 0)
+
+    def test_submitted_or_changed_git_state_cannot_be_declared_absent(self):
+        self.grant()
+        self.launch('uncertain', fail=True)
+        with patch.object(cap, 'worker_evidence', return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, 'may have been submitted'):
+                self.command('reconcile', 'sample', '--absent')
+        state = cap.read(self.repo)
+        state['reservation']['phase'] = 'prepared'
+        cap.save(self.repo, state)
+        self.git('worktree', 'add', '-b', 'other', str(self.root / 'other'), 'main')
+        with patch.object(cap, 'worker_evidence', return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, 'absence cannot be established'):
+                self.command('reconcile', 'sample', '--absent')
+        self.assertIsNotNone(cap.read(self.repo)['reservation'])
+
+    def test_expired_foreign_run_recovery_preserves_live_worktree(self):
+        self.grant()
+        self.git('worktree', 'add', '-b', 'old-worker', str(self.root / 'old-worker'), 'main')
+        state = cap.read(self.repo)
+        state['expires'] = '2000-01-01T00:00:00+00:00'
+        cap.save(self.repo, state)
+        new = {**self.caller, 'run': 'run_new', 'coordinator': 'term_new'}
+        workers = [{'dispatch': 'ctx_old', 'verdict': 'live', 'workspace': str(self.root / 'old-worker')}]
+        config_before = self.conf.read_bytes()
+        with patch.object(cap, 'owner', return_value=new), patch.object(cap, 'worker_evidence', return_value=workers):
+            self.command('recover', 'sample')
+            self.assertEqual(cap.read(self.repo)['status'], 'released')
+            self.assertEqual(cap.read(self.repo)['recovery']['workers'], workers)
+            self.grant(1)
+        self.assertTrue((self.root / 'old-worker').is_dir())
+        self.assertEqual(self.conf.read_bytes(), config_before)
+        self.assertEqual(len(awo_audit.records(self.repo)), 2)
+
+    def test_recovery_refuses_active_or_unverifiable_prior_run(self):
+        self.grant()
+        new = {**self.caller, 'run': 'run_new', 'coordinator': 'term_new'}
+        with patch.object(cap, 'owner', return_value=new):
+            with self.assertRaisesRegex(RuntimeError, 'expired lease'):
+                self.command('recover', 'sample')
+            state = cap.read(self.repo)
+            state['expires'] = '2000-01-01T00:00:00+00:00'
+            cap.save(self.repo, state)
+            with patch.object(cap, 'worker_evidence', side_effect=RuntimeError('unverifiable')):
+                with self.assertRaisesRegex(RuntimeError, 'unverifiable'):
+                    self.command('recover', 'sample')
+        self.assertEqual(cap.read(self.repo)['status'], 'active')
+
+    def test_expired_prepared_reservation_can_be_recovered_by_new_run(self):
+        self.grant()
+        with patch.object(cap, 'mark_submitted', side_effect=RuntimeError('simulated crash')):
+            with self.assertRaisesRegex(RuntimeError, 'simulated crash'):
+                self.launch('not-sent')
+        state = cap.read(self.repo)
+        state['expires'] = '2000-01-01T00:00:00+00:00'
+        cap.save(self.repo, state)
+        new = {**self.caller, 'run': 'run_new', 'coordinator': 'term_new'}
+        with patch.object(cap, 'owner', return_value=new), patch.object(cap, 'worker_evidence', return_value=[]):
+            self.command('recover', 'sample')
+        state = cap.read(self.repo)
+        self.assertEqual(state['status'], 'released')
+        self.assertIsNone(state['reservation'])
+        self.assertEqual(state['audit'][-1]['run'], 'run_new')
+        self.assertEqual(state['recovery']['absence']['result'], 'not_submitted')
+
+    def test_worker_evidence_rejects_incomplete_or_unverifiable_results(self):
+        show = {'ok': True, 'result': {'run': {'id': 'run_old', 'created_at': '2026-01-02T00:00:00Z'},
+                'removedWork': {'coverage': 'complete', 'activeWorkersAtRemoval': 0,
+                                'recordedSince': '2026-01-01T00:00:00Z'}}}
+        row = {'runId': 'run_old', 'dispatchId': 'ctx_old', 'projection': {
+            'liveness': {'verdict': 'live'}, 'workspace': {'id': '/tmp/worker'}, 'evidence': {'liveStatus': 'fresh'}}}
+        listing = {'ok': True, 'result': {'scope': {'run': 'run_old'}, 'workers': [row],
+                                         'page': {'hasMore': False, 'total': 1}}}
+        def response(argv, **kwargs):
+            data = show if argv[2] == 'run-show' else listing
+            return subprocess.CompletedProcess(argv, 0, json.dumps(data), '')
+        with patch.object(cap.subprocess, 'run', side_effect=response):
+            self.assertEqual(cap.worker_evidence('run_old')[0]['verdict'], 'live')
+            row['projection']['liveness']['verdict'] = 'unverifiable'
+            with self.assertRaisesRegex(RuntimeError, 'unverifiable'):
+                cap.worker_evidence('run_old')
+            row['projection']['liveness']['verdict'] = 'live'
+            listing['result']['page']['total'] = 2
+            with self.assertRaisesRegex(RuntimeError, 'incomplete'):
+                cap.worker_evidence('run_old')
+
+    def test_run_audit_outbox_survives_failure_and_retries_same_event(self):
+        with patch.object(cap, 'emit', side_effect=RuntimeError('offline')):
+            with self.assertRaisesRegex(RuntimeError, 'state was saved'):
+                self.grant()
+        state = cap.read(self.repo)
+        event = state['audit'][0]
+        self.assertFalse(event['delivered'])
+        with patch.object(cap, 'emit') as emit:
+            self.command('sync', 'sample')
+            self.assertEqual(emit.call_args.args[0]['id'], event['id'])
+        self.assertTrue(cap.read(self.repo)['audit'][0]['delivered'])
+
+    def test_audit_delivery_targets_responsible_run_with_stable_request(self):
+        self.audit.stop()
+        event = {'id': 'event-stable', 'run': 'run_responsible', 'action': 'release'}
+        result = subprocess.CompletedProcess([], 0, '{"ok": true}', '')
+        with patch.object(cap.subprocess, 'run', return_value=result) as command:
+            cap.emit(event)
+        argv = command.call_args.args[0]
+        self.assertEqual(argv[argv.index('--to') + 1], 'run:run_responsible')
+        self.assertEqual(argv[argv.index('--retry-request') + 1], 'event-stable')
+        self.audit.start()
 
 
 if __name__ == '__main__':

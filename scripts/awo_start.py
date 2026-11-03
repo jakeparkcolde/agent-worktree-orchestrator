@@ -163,7 +163,7 @@ def launch(args, primary, base, agent, task, before_create=lambda: None):
         rows = records(primary)
         if any(r.get('branch', '').removeprefix('refs/heads/').split('/')[-1] == task for r in rows):
             raise RuntimeError('Task worktree already exists; use --worktree PATH')
-        from awo_capacity import active_limit, configured_limit, require_clear, reserve, complete
+        from awo_capacity import active_limit, configured_limit, require_clear, reserve, mark_submitted, complete
         require_clear(primary)
         base_limit = configured_limit(args.project)
         if len(rows) >= active_limit(args.project, primary, base_limit, len(rows)):
@@ -182,6 +182,7 @@ def launch(args, primary, base, agent, task, before_create=lambda: None):
                 argv += ['--prompt', args.goal]
         before_create()
         reservation = reserve(args.project, primary, base_limit, rows, task)
+        mark_submitted(primary, reservation)
         try:
             raw = orca(*argv)
         except (RuntimeError, subprocess.SubprocessError, OSError):
