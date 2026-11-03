@@ -73,7 +73,7 @@ def save(state_path, state):
             os.unlink(name)
 
 
-def inspect(path, base, record, primary, meta, now, thresholds):
+def inspect(path, base, record, primary, meta, now, thresholds, local_completed=False, reviewed_completed=False):
     row = {'path': path, 'branch': record.get('branch', ''), 'classification': 'BLOCKED', 'reasons': [], 'metadata': meta}
     try:
         if path == primary:
@@ -115,14 +115,17 @@ def inspect(path, base, record, primary, meta, now, thresholds):
         idle = max(0, now - activity) / 3600
         row.update(head=head, topology_unique=topology, patch_unique=patch_unique, patch_equivalent=equivalent, tree_diff_files=tree_count, head_contained=ancestor, unpushed=unpushed, tracked_categories=kinds, age_hours=age, idle_hours=idle)
         reasons = row['reasons']
-        if hidden or status or in_progress or (unpushed is not None and unpushed > 0):
+        # In the explicitly selected local-main completion path, commits already
+        # contained in main are preserved there even when not pushed upstream.
+        unpushed_unique = unpushed is not None and unpushed > 0 and not (local_completed and ancestor)
+        if hidden or status or in_progress or unpushed_unique:
             reasons.append('hidden index flags, dirty/ignored/untracked data, in-progress Git operation, or unpushed commits')
         elif kinds['runtime'] or kinds['artifacts'] or kinds['scratch']:
             row['classification'] = 'ARCHIVE' if kinds['artifacts'] and not kinds['runtime'] else 'REVIEW'
             reasons.append('tracked runtime/artifacts/scratch require manual preservation review')
-        elif age < thresholds[0] or idle < thresholds[0]:
+        elif not (local_completed and reviewed_completed) and (age < thresholds[0] or idle < thresholds[0]):
             row['classification'] = 'ACTIVE'
-        elif age < thresholds[1] or idle < thresholds[1]:
+        elif not (local_completed and reviewed_completed) and (age < thresholds[1] or idle < thresholds[1]):
             row['classification'] = 'ACTIVE_IDLE'
         elif patch_unique == 0 and tree_count == 0 and ancestor:
             row['classification'] = 'SAFE_CLEANUP'
@@ -142,6 +145,22 @@ def inspect(path, base, record, primary, meta, now, thresholds):
         row['classification'] = 'BLOCKED'
         row['reasons'] = ['inspection failed; no cleanup permitted']
     return row
+
+
+def remove_checked(repo, base, row, primary, meta, thresholds, *, local_completed=False, reviewed_completed=False, guard=None):
+    """Shared non-force removal path; every caller must pass fresh audit gates."""
+    path = row['path']
+    current = {r['worktree']: r for r in records(repo)}
+    fresh = inspect(path, base, current.get(path, {'prunable': ''}), primary,
+                    meta, time.time(), thresholds, local_completed=local_completed,
+                    reviewed_completed=reviewed_completed)
+    if fresh['classification'] != 'SAFE_CLEANUP' or fresh.get('head') != row.get('head'):
+        raise RuntimeError('revalidation refused cleanup')
+    if guard:
+        guard()
+    git(repo, 'worktree', 'remove', '--', path)
+    if Path(path).exists() or any(r['worktree'] == path for r in records(repo)):
+        raise RuntimeError('removal outcome unverified')
 
 
 def main():
@@ -169,7 +188,11 @@ def main():
     if not (24 <= thresholds[0] <= thresholds[1] and 72 <= thresholds[1] <= thresholds[2]):
         raise RuntimeError('thresholds must be ordered and preserve minimum 24h/72h protection')
     if args.apply:
-        git(path, 'fetch', '--prune', 'origin')
+        local_ref = base if base.startswith('refs/heads/') else 'refs/heads/' + base
+        is_local_branch = subprocess.run(['git', '-C', path, 'show-ref', '--verify', '--quiet', local_ref],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).returncode == 0
+        if base.startswith(('origin/', 'refs/remotes/')) or not is_local_branch:
+            git(path, 'fetch', '--prune', 'origin')
     git(path, 'rev-parse', '--verify', base + '^{commit}')
     worktrees = records(path)
     if not worktrees:
@@ -204,14 +227,12 @@ def main():
             if row['classification'] != 'SAFE_CLEANUP':
                 failed = failed or bool(args.worktree)
                 continue
-            current = {r['worktree']: r for r in records(path)}
-            fresh = inspect(row['path'], base, current.get(row['path'], {'prunable': ''}), primary, state[row['path']], time.time(), thresholds)
-            if fresh['classification'] != 'SAFE_CLEANUP' or fresh.get('head') != row.get('head'):
-                row['reasons'].append('revalidation refused cleanup')
+            try:
+                remove_checked(path, base, row, primary, state[row['path']], thresholds)
+                row['removed'] = True
+            except (RuntimeError, OSError, subprocess.SubprocessError):
+                row['reasons'].append('revalidation or removal failed; inspect before retry')
                 failed = True
-                continue
-            git(path, 'worktree', 'remove', '--', row['path'])
-            row['removed'] = True
     alerts = []
     if len(rows) >= limit:
         alerts.append('max-worktrees threshold reached: %s/%s' % (len(rows), limit))

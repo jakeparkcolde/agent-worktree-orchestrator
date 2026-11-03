@@ -69,6 +69,30 @@ def removed_confirmed(repo, task):
             and all(r['worktree'] != task['path'] for r in audit.records(repo)))
 
 
+def processes_absent(path):
+    """Fail closed when the OS cannot inspect open files and working directories."""
+    try:
+        result = subprocess.run(['lsof', '-nP', '+D', path], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=30)
+        return result.returncode == 1 and not result.stdout and not result.stderr
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def local_candidate(key, repo, path, reviewed=False):
+    from awo_lifecycle import cleanup_preview
+    base = 'refs/heads/main'
+    rows = audit.records(repo)
+    ordinary = cleanup_preview(key, repo, base, rows).get(path)
+    record = next((r for r in rows if r['worktree'] == path), None)
+    if ordinary is None or record is None:
+        return None
+    thresholds = tuple(float(audit.config(key, k, str(v))) for k, v in
+                       [('active_hours', 24), ('recent_hours', 72), ('stale_hours', 168)])
+    return audit.inspect(path, base, record, rows[0]['worktree'], ordinary['metadata'],
+                         time.time(), thresholds, local_completed=True, reviewed_completed=reviewed)
+
+
 def finish_preview(args, repo, task, sessions=None, cleanup_rows=None):
     from awo_lifecycle import verify, projects, cleanup_preview, session_snapshot, sessions_at
     report = {'mode': 'PREVIEW', 'task_id': task['id'], 'path': task.get('path'),
@@ -171,6 +195,10 @@ def finish(args, repo, file, tasks, task):
         raise RuntimeError('--timeout은 양수여야 합니다.')
     if removed_confirmed(repo, task):
         return dict(finish_preview(args, repo, task), mode='APPLY')
+    if task.get('finish', {}).get('cleanup', {}).get('state') == 'attempting':
+        # The previous remove may have succeeded. Never retry an uncertain operation.
+        return dict(finish_preview(args, repo, task), mode='APPLY',
+                    blocked='이전 정리 결과 미확인: worktree 등록과 경로를 수동 대조하세요.')
     verify(repo, task)
     if pending(repo):
         raise RuntimeError('미확인 실행 기록: task reconcile 필요')
@@ -316,30 +344,52 @@ def finish(args, repo, file, tasks, task):
     report = finish_preview(args, repo, task)
     record('integration', report['integration'])
     if args.cleanup:
-        cleanup = report['cleanup']
-        if (report['integration']['state'] != 'contained'
-                or cleanup.get('inspection', {}).get('classification') != 'SAFE_CLEANUP'
-                or sessions_at(session_snapshot(), path)['state'] != 'absent'
-                or not args.processes_checked):
-            cleanup['reason'] = '통합/기존 cleanup 보호/세션 부재/--processes-checked 모두 필요'
-            record('cleanup', cleanup)
-        else:
+        reviewed = bool(getattr(args, 'reviewed_cleanup', False))
+        cleanup = {'state': 'pending', 'base_ref': 'refs/heads/main', 'at': now(),
+                   'review': 'caller asserted independent review' if reviewed else 'not asserted'}
+        remove_invoked = False
+        try:
+            # This is deliberately a separate, task-bound local-main check. The
+            # normal audit/cleanup path retains its configured-base semantics.
+            base = 'refs/heads/main'
+            base_head = git(repo, 'rev-parse', '--verify', base + '^{commit}')
+            candidate = local_candidate(args.project, repo, path, reviewed=reviewed)
+            cleanup.update(base_head=base_head, inspection=candidate)
+            if candidate:
+                record('integration', {'state': 'contained' if candidate.get('head_contained') else 'merge_pending',
+                                       'base_ref': base, 'base_head': base_head, 'head': current['head'],
+                                       'source': 'local main; no fetch/merge/push'})
+            if (not candidate or candidate.get('classification') != 'SAFE_CLEANUP'
+                    or not args.processes_checked
+                    or sessions_at(session_snapshot(), path)['state'] != 'absent'
+                    or not processes_absent(path)):
+                raise RuntimeError('local main/기존 보존·시간 보호/세션·프로세스 확인 필요')
             verify(repo, task)
             if snapshot(path) != current:
-                return blocked('정리 직전 파일 변경: 보존합니다.')
+                raise RuntimeError('정리 직전 파일 변경: 보존합니다.')
             handoff(repo, task, 'finish-cleanup')
-            record('cleanup', dict(cleanup, state='attempting'))
-            proc = subprocess.run([str(ROOT / 'bin/awo'), 'cleanup', args.project, '--worktree', path,
-                                   '--apply', '--json'], capture_output=True, text=True)
-            try:
-                data = json.loads(proc.stdout)
-                rows = data['worktrees']
-                removed = proc.returncode == 0 and len(rows) == 1 and rows[0].get('path') == path and rows[0].get('removed') is True
-            except (ValueError, KeyError, TypeError):
-                removed = False
-            record('cleanup', dict(cleanup, state='removed' if removed else 'pending',
-                                   exit_code=proc.returncode, at=now(),
-                                   reason='기존 cleanup CLI 결과 검증' if removed else 'cleanup 실패/보호 거부: 기존 CLI preview로 확인'))
+            record('cleanup', dict(cleanup, state='attempting', head=current['head'], identity=current['identity']))
+            def guard():
+                verify(repo, task)
+                if (git(repo, 'rev-parse', '--verify', base + '^{commit}') != base_head
+                        or snapshot(path) != current
+                        or sessions_at(session_snapshot(), path)['state'] != 'absent'
+                        or not processes_absent(path)):
+                    raise RuntimeError('정리 직전 상태가 바뀌었거나 확인 불가')
+            thresholds = tuple(float(audit.config(args.project, k, str(v))) for k, v in
+                               [('active_hours', 24), ('recent_hours', 72), ('stale_hours', 168)])
+            remove_invoked = True
+            audit.remove_checked(repo, base, candidate, audit.records(repo)[0]['worktree'],
+                                 candidate['metadata'], thresholds, local_completed=True,
+                                 reviewed_completed=reviewed, guard=guard)
+            record('cleanup', dict(cleanup, state='removed', head=current['head'], at=now()))
+        except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            # Preserve the attempt marker when the remove may have run.
+            attempted = remove_invoked and state.get('cleanup', {}).get('state') == 'attempting'
+            record('cleanup', dict(state['cleanup'] if attempted else cleanup,
+                                   state='attempting' if attempted else 'pending', reason=str(exc), at=now()))
     report = finish_preview(args, repo, task)
+    if args.cleanup and not removed_confirmed(repo, task):
+        report['cleanup']['last_attempt'] = copy.deepcopy(state.get('cleanup', {}))
     report['mode'] = 'APPLY'
     return report

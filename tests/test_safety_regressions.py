@@ -63,6 +63,14 @@ class CleanupRegressionTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(self.wt.exists())
 
+    def test_local_base_cleanup_does_not_require_origin(self):
+        self.config.write_text(self.config.read_text().replace('origin/main', 'main'))
+        self.git('remote', 'remove', 'origin')
+        self.age()
+        result = self.cli('cleanup', '--worktree', str(self.wt), '--apply')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.wt.exists())
+
     def test_exact_target_and_explicit_bulk(self):
         self.age()
         result = self.cli('cleanup', '--worktree', str(self.wt), '--json')
