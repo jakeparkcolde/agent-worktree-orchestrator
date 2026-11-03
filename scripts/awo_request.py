@@ -201,6 +201,14 @@ def execute(args, key, project, path, rows, file):
     with project_lock(path), task_lock(file):
         if pending(path):
             raise RuntimeError("이전 실행 결과 미확인: task reconcile 필요")
+        # The preview snapshot was taken before acquiring the project lock.
+        # Never decide a creation against its potentially stale limit or base.
+        fresh = registry().get(key)
+        if not fresh or Path(fresh['path']).expanduser().resolve() != Path(path).resolve():
+            raise RuntimeError('project path changed while acquiring the lock; retry')
+        if fresh['base_ref'] != project['base_ref']:
+            raise RuntimeError('project base changed while acquiring the lock; retry')
+        project = fresh
         prepared = subprocess.run([str(ROOT / 'scripts/prepare-base.sh'), path, project['base_ref']],
                                   capture_output=True, text=True)
         if prepared.returncode:
