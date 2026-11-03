@@ -14,6 +14,9 @@ Usage:
   awo doctor
   awo status <project>
   awo start <project> <task-name> [agent] [goal] [--worktree PATH] [--new-session]
+  awo capacity grant <project> --extra N --hours N --goal GOAL --reason TEXT --checkpoint TEXT
+  awo capacity status|release|rebind|recover|sync <project>
+  awo capacity reconcile <project> [--absent]
   awo request <text> [--project KEY] [--goal GOAL] [--task NAME] [--advise none|jev] [--apply]
   awo jev-trial status|report [--json]
   awo jev-trial feedback EVENT_ID --result accepted|corrected|uncertain [--critical-misroute] [--json]
@@ -59,6 +62,10 @@ case "$cmd" in
   request)
     shift
     exec python3 "$ROOT/scripts/awo_request.py" "$@"
+    ;;
+  capacity)
+    shift
+    exec python3 "$ROOT/scripts/awo_capacity.py" "$@"
     ;;
   jev-trial)
     shift

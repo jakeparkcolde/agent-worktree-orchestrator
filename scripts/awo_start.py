@@ -163,7 +163,10 @@ def launch(args, primary, base, agent, task, before_create=lambda: None):
         rows = records(primary)
         if any(r.get('branch', '').removeprefix('refs/heads/').split('/')[-1] == task for r in rows):
             raise RuntimeError('Task worktree already exists; use --worktree PATH')
-        if len(rows) >= int(config(args.project, 'max_worktrees', '3')):
+        from awo_capacity import active_limit, configured_limit, require_clear, reserve, mark_submitted, complete
+        require_clear(primary)
+        base_limit = configured_limit(args.project)
+        if len(rows) >= active_limit(args.project, primary, base_limit, len(rows)):
             raise RuntimeError('Worktree limit reached')
         if base.startswith('origin/'):  # local-only repositories use a local base
             subprocess.run(['git', '-C', str(primary), 'fetch', '--prune', 'origin'],
@@ -178,6 +181,8 @@ def launch(args, primary, base, agent, task, before_create=lambda: None):
             if args.goal:
                 argv += ['--prompt', args.goal]
         before_create()
+        reservation = reserve(args.project, primary, base_limit, rows, task)
+        mark_submitted(primary, reservation)
         try:
             raw = orca(*argv)
         except (RuntimeError, subprocess.SubprocessError, OSError):
@@ -207,6 +212,7 @@ def launch(args, primary, base, agent, task, before_create=lambda: None):
             receipt.update(path=str(target), reason='Created path could not be verified; inspect Orca before retrying')
             raw['awo_dispatch'] = receipt
             return raw, 3
+        complete(primary, reservation, target)
         if agent == 'none':
             receipt.update(path=str(target), branch=branch, state='worktree_only',
                            reason='Worktree created without an agent terminal; 독립 워커 연결이 필요합니다; 거점은 구현하지 않습니다')
