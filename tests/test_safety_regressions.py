@@ -59,29 +59,43 @@ class CleanupRegressionTests(unittest.TestCase):
                 os.utime(path, (old, old))
 
     def test_recent_apply_refuses(self):
+        preview = self.cli('cleanup', '--worktree', str(self.wt), '--json')
+        self.assertEqual(json.loads(preview.stdout)['worktrees'][0]['classification'], 'ACTIVE')
+        result = self.cli('cleanup', '--worktree', str(self.wt), '--apply', '--reviewed-cleanup', '--processes-checked')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.wt.exists())
+
+    def test_old_cleanup_cannot_bypass_review_single_or_bulk(self):
+        self.age()
         result = self.cli('cleanup', '--worktree', str(self.wt), '--apply')
         self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.wt.exists())
+        self.cli('cleanup', '--all-safe', '--apply')
         self.assertTrue(self.wt.exists())
 
     def test_local_base_cleanup_does_not_require_origin(self):
         self.config.write_text(self.config.read_text().replace('origin/main', 'main'))
         self.git('remote', 'remove', 'origin')
         self.age()
-        result = self.cli('cleanup', '--worktree', str(self.wt), '--apply')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.wt.exists())
+        result = self.cli('cleanup', '--worktree', str(self.wt), '--apply',
+                          '--reviewed-cleanup', '--processes-checked', '--json')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('fetch', result.stderr)
+        self.assertTrue(self.wt.exists())  # no completed task evidence
 
     def test_exact_target_and_explicit_bulk(self):
         self.age()
         result = self.cli('cleanup', '--worktree', str(self.wt), '--json')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)['worktrees'][0]['classification'], 'SAFE_CLEANUP')
+        row = json.loads(result.stdout)['worktrees'][0]
+        self.assertEqual(row['classification'], 'REVIEW_REQUIRED')
+        self.assertEqual(row['git_classification'], 'SAFE_CLEANUP')
         self.assertTrue(self.wt.exists())
         self.assertNotEqual(self.cli('cleanup', '--apply').returncode, 0)
-        self.assertNotEqual(self.cli('cleanup', '--worktree', str(self.wt) + '-wrong', '--apply').returncode, 0)
-        result = self.cli('cleanup', '--all-safe', '--apply')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.wt.exists())
+        self.assertNotEqual(self.cli('cleanup', '--worktree', str(self.wt) + '-wrong', '--apply', '--reviewed-cleanup', '--processes-checked').returncode, 0)
+        result = self.cli('cleanup', '--all-safe', '--apply', '--reviewed-cleanup', '--processes-checked')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.wt.exists())  # no completed task evidence
         self.assertTrue(self.repo.exists())
 
     def test_targeted_apply_removes_only_selected_worktree(self):
@@ -91,25 +105,30 @@ class CleanupRegressionTests(unittest.TestCase):
         preview = self.cli('cleanup', '--all-safe', '--json')
         self.assertEqual(preview.returncode, 0, preview.stderr)
         self.assertTrue(self.wt.exists())
-        result = self.cli('cleanup', '--worktree', str(self.wt), '--apply')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.wt.exists())
+        result = self.cli('cleanup', '--worktree', str(self.wt), '--apply',
+                          '--reviewed-cleanup', '--processes-checked')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.wt.exists())
         self.assertTrue(other.exists())
 
     def test_dirty_and_ignored_data_refuse(self):
         self.age()
         (self.wt / 'code.txt').write_text('changed\n')
-        self.assertNotEqual(self.cli('cleanup', '--worktree', str(self.wt), '--apply').returncode, 0)
+        preview = self.cli('cleanup', '--worktree', str(self.wt), '--json')
+        self.assertEqual(json.loads(preview.stdout)['worktrees'][0]['classification'], 'BLOCKED')
+        self.assertNotEqual(self.cli('cleanup', '--worktree', str(self.wt), '--apply', '--reviewed-cleanup', '--processes-checked').returncode, 0)
         (self.wt / 'code.txt').write_text('initial\n')
         (self.wt / 'local-only').mkdir()
         (self.wt / 'local-only/private.txt').write_text('private fixture\n')
-        self.assertNotEqual(self.cli('cleanup', '--worktree', str(self.wt), '--apply').returncode, 0)
+        preview = self.cli('cleanup', '--worktree', str(self.wt), '--json')
+        self.assertEqual(json.loads(preview.stdout)['worktrees'][0]['classification'], 'BLOCKED')
+        self.assertNotEqual(self.cli('cleanup', '--worktree', str(self.wt), '--apply', '--reviewed-cleanup', '--processes-checked').returncode, 0)
         self.assertEqual((self.wt / 'local-only/private.txt').read_text(), 'private fixture\n')
 
     def test_corrupted_metadata_refuses(self):
         for content in ('{broken', '[]', '{"bad": {"first_seen_at": NaN, "last_activity_at": NaN}}'):
             self.state.write_text(content)
-            result = self.cli('cleanup', '--all-safe', '--apply')
+            result = self.cli('cleanup', '--all-safe', '--apply', '--reviewed-cleanup', '--processes-checked')
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertTrue(self.wt.exists())
 
@@ -117,7 +136,9 @@ class CleanupRegressionTests(unittest.TestCase):
         self.age()
         self.git('worktree', 'remove', str(self.wt))
         self.git('worktree', 'add', str(self.wt), 'task')
-        result = self.cli('cleanup', '--worktree', str(self.wt), '--apply', '--json')
+        preview = self.cli('cleanup', '--worktree', str(self.wt), '--json')
+        self.assertEqual(json.loads(preview.stdout)['worktrees'][0]['classification'], 'ACTIVE')
+        result = self.cli('cleanup', '--worktree', str(self.wt), '--apply', '--reviewed-cleanup', '--processes-checked', '--json')
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertTrue(self.wt.exists())
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Conservative worktree discovery and cleanup. No file contents are inspected."""
+"""Conservative worktree discovery and task-bound cleanup."""
 import argparse
 import hashlib
 import json
@@ -165,6 +165,56 @@ def remove_checked(repo, base, row, primary, meta, thresholds, *, local_complete
         raise RuntimeError('removal outcome unverified')
 
 
+def cleanup_completed(project, repo, primary, selected, *, reviewed=False, processes_checked=False):
+    """Apply selected cleanup through the task's locked completion safeguards."""
+    if reviewed is not True or processes_checked is not True:
+        raise RuntimeError('caller review and process checks are required')
+    from awo_completion import finish, removed_confirmed
+    from awo_request import load_tasks, task_lock
+    from awo_state import folder, project_lock
+
+    file = folder(repo) / 'tasks.json'
+    with project_lock(repo), task_lock(file):
+        tasks = load_tasks(file)
+        for row in selected:
+            if row['path'] == primary:
+                continue
+            matches = [t for t in tasks if t.get('path') == row['path']]
+            if (len(matches) != 1 or matches[0].get('project') != project
+                    or matches[0].get('state') != '완료'
+                    or matches[0].get('finish', {}).get('result', {}).get('state') != 'complete'
+                    or matches[0].get('finish', {}).get('validation', {}).get('state') != 'passed'):
+                row['git_classification'] = row['classification']
+                row['classification'] = 'BLOCKED'
+                row['reasons'].append('unique completed task and executed validation required')
+                row['cleanup_failed'] = True
+                continue
+            task = matches[0]
+            finish_args = argparse.Namespace(project=project, id=task['id'], action='finish', apply=True,
+                validate=[], validation=None, timeout=300, file=[], message=None, owner_session=None,
+                ownership_checked=False, close=False, cleanup=True, reviewed_cleanup=True,
+                next=None, input_checked=False, processes_checked=True, reconcile_commit=False)
+            try:
+                finish(finish_args, repo, file, tasks, task)
+                if removed_confirmed(repo, task):
+                    row['configured_base_classification'] = row['classification']
+                    row['configured_base_reasons'] = row['reasons']
+                    row['classification'] = 'SAFE_CLEANUP'
+                    row['reasons'] = ['completed task and local main safety checks passed']
+                    row['removal_base'] = 'refs/heads/main'
+                    row['removed'] = True
+                else:
+                    row['git_classification'] = row['classification']
+                    row['classification'] = 'BLOCKED'
+                    row['reasons'].append('task completion safety checks refused removal')
+                    row['cleanup_failed'] = True
+            except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError):
+                row['git_classification'] = row['classification']
+                row['classification'] = 'BLOCKED'
+                row['reasons'].append('task completion verification failed; preserve and inspect')
+                row['cleanup_failed'] = True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['audit', 'watch', 'cleanup'])
@@ -174,6 +224,8 @@ def main():
     group.add_argument('--worktree')
     group.add_argument('--all-safe', action='store_true')
     parser.add_argument('--apply', action='store_true')
+    parser.add_argument('--reviewed-cleanup', action='store_true', help='caller confirms independent review for every selected completed task')
+    parser.add_argument('--processes-checked', action='store_true', help='caller has checked relevant processes; live checks still required')
     parser.add_argument('--sessions', action='store_true')
     parser.add_argument('--notify', action='store_true')
     args = parser.parse_args()
@@ -181,8 +233,15 @@ def main():
         parser.error('--sessions and --notify are watch options')
     if args.apply and (args.command != 'cleanup' or not (args.worktree or args.all_safe)):
         parser.error('--apply requires cleanup and explicit --worktree PATH or --all-safe')
+    if (args.reviewed_cleanup or args.processes_checked) and args.command != 'cleanup':
+        parser.error('--reviewed-cleanup and --processes-checked are cleanup options')
+    if args.apply and not (args.reviewed_cleanup and args.processes_checked):
+        parser.error('cleanup --apply requires --reviewed-cleanup and --processes-checked')
     path = str(Path(config(args.project, 'path')).expanduser().resolve())
-    base = config(args.project, 'base_ref', 'origin/main')
+    configured_base = config(args.project, 'base_ref', 'origin/main')
+    # Completion cleanup is evaluated against the local integration branch.
+    # Audit/watch retain the configured base and its existing semantics.
+    base = 'refs/heads/main' if args.command == 'cleanup' else configured_base
     thresholds = tuple(float(config(args.project, k, str(v))) for k, v in [('active_hours', 24), ('recent_hours', 72), ('stale_hours', 168)])
     limit = int(config(args.project, 'max_worktrees', '3'))
     if limit < 1 or not all(math.isfinite(v) for v in thresholds):
@@ -215,7 +274,8 @@ def main():
     for record in worktrees:
         wt = record['worktree']
         meta = state.setdefault(wt, {'project': args.project, 'path': wt, 'created_at': None, 'first_seen_at': now, 'last_activity_at': now, 'source': 'orca-inferred' if 'orca' in Path(wt).parts or '.orca' in Path(wt).parts else 'git-discovery', 'agent': None})
-        rows.append(inspect(wt, base, record, primary, meta, now, thresholds))
+        rows.append(inspect(wt, base, record, primary, meta, now, thresholds,
+                            local_completed=args.command == 'cleanup'))
     save(state_path, state)
     selected = rows
     if args.worktree:
@@ -225,16 +285,16 @@ def main():
             raise RuntimeError('--worktree must identify a registered exact path')
     failed = False
     if args.apply:
+        cleanup_completed(args.project, path, primary, selected, reviewed=args.reviewed_cleanup,
+                          processes_checked=args.processes_checked)
+        failed = any(row.get('cleanup_failed') or (args.worktree and not row.get('removed')) for row in selected)
+    elif args.command == 'cleanup':
         for row in selected:
-            if row['classification'] != 'SAFE_CLEANUP':
-                failed = failed or bool(args.worktree)
-                continue
-            try:
-                remove_checked(path, base, row, primary, state[row['path']], thresholds)
-                row['removed'] = True
-            except (RuntimeError, OSError, subprocess.SubprocessError):
-                row['reasons'].append('revalidation or removal failed; inspect before retry')
-                failed = True
+            if row['path'] != primary:
+                if row['classification'] == 'SAFE_CLEANUP':
+                    row['git_classification'] = row['classification']
+                    row['classification'] = 'REVIEW_REQUIRED'
+                row['reasons'].append('apply requires an independently reviewed completed task and process/session checks')
     alerts = []
     if len(rows) >= limit:
         alerts.append('max-worktrees threshold reached: %s/%s' % (len(rows), limit))
@@ -245,7 +305,8 @@ def main():
             alerts.append('STALE (72h threshold): ' + row['path'])
         elif row.get('age_hours', 0) >= thresholds[0]:
             alerts.append('NOTICE (24h threshold): ' + row['path'])
-    report = {'project': args.project, 'base_ref': base, 'mode': 'APPLY' if args.apply else 'DRY-RUN', 'worktrees': selected, 'alerts': alerts}
+    report = {'project': args.project, 'base_ref': base, 'configured_base_ref': configured_base,
+              'mode': 'APPLY' if args.apply else 'DRY-RUN', 'worktrees': selected, 'alerts': alerts}
     if args.sessions:
         from awo_sessions import inspect_sessions
         report['sessions'] = inspect_sessions()

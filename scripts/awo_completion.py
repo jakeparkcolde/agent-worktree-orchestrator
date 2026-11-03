@@ -102,7 +102,8 @@ def finish_preview(args, repo, task, sessions=None, cleanup_rows=None):
               'integration': {'state': 'unknown'}, 'session': {'state': 'unknown'},
               'cleanup': {'state': 'pending'}, 'remaining': [],
               'user_validation': copy.deepcopy(task.get('finish', {}).get('user_validation')),
-              'requested': {k: getattr(args, k, None) for k in ('validate', 'file', 'message', 'close', 'cleanup')}}
+              'requested': {k: getattr(args, k, None) for k in
+                            ('validate', 'file', 'message', 'close', 'cleanup', 'reviewed_cleanup', 'processes_checked')}}
     if task.get('path') and removed_confirmed(repo, task):
         report.update(cleanup=copy.deepcopy(task['finish']['cleanup']),
                       validation=copy.deepcopy(task['finish'].get('validation', {})),
@@ -144,10 +145,11 @@ def finish_preview(args, repo, task, sessions=None, cleanup_rows=None):
         reasons = row['reasons'] or [{
             'ACTIVE': '최근 생성/활동 24h 보호: 폴더 정리대기',
             'ACTIVE_IDLE': '최근 생성/활동 72h 보호: 폴더 정리대기',
-            'SAFE_CLEANUP': '정리 후보: --apply --cleanup --processes-checked에서 재검사',
+            'SAFE_CLEANUP': '정리 후보: 독립 검토 확인과 --apply --cleanup --reviewed-cleanup --processes-checked에서 재검사',
         }.get(row['classification'], row['classification'])]
         report['cleanup'] = {'state': 'pending', 'inspection': row, 'reasons': reasons,
-                             'command': ['awo', 'cleanup', args.project, '--worktree', task['path'], '--apply', '--json']}
+                             'command': ['awo', 'task', 'finish', args.project, task['id'], '--apply', '--cleanup',
+                                         '--reviewed-cleanup', '--processes-checked']}
         report['remaining'].append('폴더 정리 대기: ' + '; '.join(reasons))
     except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         report['remaining'].append(str(exc))
