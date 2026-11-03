@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -127,13 +128,26 @@ def emit(event):
         raise RuntimeError('Run audit delivery unverified; use capacity sync to retry')
 
 
-def record_decision(repo, state, caller, action, details):
+def stage_decision(repo, state, caller, action, details):
     event = {'id': str(uuid.uuid4()), 'run': caller['run'], 'actor': caller,
              'project': state['project'], 'action': action,
              'at': datetime.now(timezone.utc).isoformat(), 'details': details, 'delivered': False}
     state.setdefault('audit', []).append(event)
     save(repo, state)
-    flush_audit(repo, state)
+    return event
+
+
+def deliver_event(repo, state, event):
+    try:
+        emit(event)
+        event['delivered'] = True
+        save(repo, state)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        raise RuntimeError('capacity state was saved but Run audit delivery is pending; use capacity sync')
+
+
+def record_decision(repo, state, caller, action, details):
+    deliver_event(repo, state, stage_decision(repo, state, caller, action, details))
 
 
 def flush_audit(repo, state):
@@ -238,6 +252,92 @@ def reconcile_absent(repo, state, workers):
     return evidence
 
 
+def manual_evidence(repo, state, caller, args):
+    """Record an operator's checked facts; do not pretend Orca proved them."""
+    if (not args.manual_evidence or len(args.manual_evidence.strip()) < 20
+            or not args.confirm_stopped or not args.confirm_absent or not args.confirm_workers):
+        raise RuntimeError('manual recovery requires detailed evidence and all three explicit confirmations')
+    try:
+        workers = worker_evidence(state['owner']['run'])
+        worker_check = {'state': 'observed', 'workers': workers}
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        workers = []
+        worker_check = {'state': 'unverifiable', 'reason': str(exc)}
+    reservation = state.get('reservation')
+    file = folder(repo) / 'dispatch.json'
+    current = pending(repo)
+    intent = None
+    digest = None
+    if reservation or current:
+        try:
+            raw = file.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            if not args.dispatch_sha256 or args.dispatch_sha256 != digest:
+                raise RuntimeError('provide the SHA-256 of the exact reviewed dispatch.json')
+            intent = json.loads(raw)
+            if (intent.get('schema_version') != 1 or intent.get('state') not in ('pending', 'unverified', 'reconciled')
+                    or not isinstance(intent.get('task'), str) or not intent['task']
+                    or not isinstance(intent.get('receipt', {}), dict)):
+                raise ValueError()
+            if reservation and (args.reservation_id != reservation.get('id')
+                                or reservation.get('task') != intent['task']):
+                raise RuntimeError('provide the exact reviewed reservation ID')
+            if not reservation and args.reservation_id and not any(
+                    e.get('dispatch_sha256') == digest and (e.get('reservation') or {}).get('id') == args.reservation_id
+                    and e.get('by') == caller for e in state.get('manual_recoveries', [])):
+                raise RuntimeError('reservation ID does not match a staged recovery')
+            rows = records(repo)
+            task = intent['task']
+            matches = lambda value: bool(re.fullmatch(re.escape(task) + r'(?:-\d+)?', value))
+            if any(matches(r.get('branch', '').split('/')[-1]) for r in rows):
+                raise RuntimeError('matching worktree exists; preserve it and use task reconcile')
+            paths = [intent.get('path'), intent.get('receipt', {}).get('path')]
+            for path in paths:
+                if path is not None and (not isinstance(path, str) or not Path(path).is_absolute()
+                                         or os.path.lexists(path) or any(r['worktree'] == path for r in rows)):
+                    raise RuntimeError('reported worktree exists or has invalid identity; preserve it')
+            if any(matches(str(w['workspace']).split('::')[-1].rstrip('/').split('/')[-1]) for w in workers):
+                raise RuntimeError('matching worker exists; preserve it and inspect its status')
+        except (OSError, ValueError, TypeError, KeyError):
+            raise RuntimeError('dispatch or worktree evidence is incomplete; preserve it')
+    else:
+        rows = records(repo)
+        if args.dispatch_sha256 or args.reservation_id:
+            prior = next((e for e in reversed(state.get('manual_recoveries', []))
+                          if e.get('dispatch_sha256') == args.dispatch_sha256
+                          and (e.get('reservation') or {}).get('id') == args.reservation_id
+                          and e.get('by') == caller), None)
+            try:
+                completed = json.loads(file.read_text())
+                if (not prior or completed.get('state') != 'reconciled'
+                        or completed.get('capacity_manual_recovery') != prior
+                        or rows != prior.get('worktrees')):
+                    raise ValueError()
+                task = completed.get('task')
+                if not isinstance(task, str) or any(re.fullmatch(re.escape(task) + r'(?:-\d+)?',
+                        str(w['workspace']).split('::')[-1].rstrip('/').split('/')[-1]) for w in workers):
+                    raise ValueError()
+            except (OSError, ValueError, TypeError, KeyError):
+                raise RuntimeError('no pending or matching previously verified recovery identity')
+            return prior
+    evidence = {'kind': 'operator_attested', 'by': caller, 'text': args.manual_evidence.strip(),
+                'confirm_stopped': True, 'confirm_absent': True, 'confirm_workers': True,
+                'worker_check': worker_check, 'worktrees': rows, 'dispatch_sha256': digest,
+                'reservation': reservation, 'checked_at': datetime.now(timezone.utc).isoformat(),
+                'limitation': 'Operator assertions are not independent Orca proof; external creation may race.'}
+    state.setdefault('manual_recoveries', []).append(evidence)
+    state['reservation'] = None
+    event = stage_decision(repo, state, caller, 'manual-recovery-evidence', evidence)
+    if intent is not None:
+        intent.update(state='reconciled', registration_pending=False, capacity_manual_recovery=evidence)
+        durable_save(file, intent)
+    try:
+        deliver_event(repo, state, event)
+    except RuntimeError:
+        pass  # The durable outbox retains the decision for a later sync.
+    return evidence
+
+
 def active_limit(project, repo, base_limit, count):
     """Caller holds project_lock for authoritative decisions; previews are advisory."""
     if count < base_limit:
@@ -320,6 +420,16 @@ def main():
     rebind.add_argument('project')
     recover = sub.add_parser('recover')
     recover.add_argument('project')
+    for command in (reconcile, recover):
+        command.description = ('Manual recovery records the coordinator’s assertions, not independent proof; '
+                               'external creation may race and all affected workers must be checked.')
+    for command in (reconcile, recover):
+        command.add_argument('--manual-evidence', help='specific operator-verified facts; not independent proof')
+        command.add_argument('--confirm-stopped', action='store_true', help='operator verified no creation remains in flight')
+        command.add_argument('--confirm-absent', action='store_true', help='operator verified the target worktree is absent')
+        command.add_argument('--confirm-workers', action='store_true', help='operator checked affected worker states')
+        command.add_argument('--dispatch-sha256', help='SHA-256 of the exact reviewed dispatch.json')
+        command.add_argument('--reservation-id', help='exact reviewed reservation ID, when present')
     sync = sub.add_parser('sync')
     sync.add_argument('project')
     status = sub.add_parser('status')
@@ -331,7 +441,13 @@ def main():
         raise RuntimeError('configured project must be a Git checkout root')
     repo = Path(records(repo)[0]['worktree'])
     if args.action == 'status':
-        print(json.dumps(read(repo), ensure_ascii=False, indent=2))
+        state = read(repo)
+        file = folder(repo) / 'dispatch.json'
+        result = dict(state) if state else {}
+        result['inspection'] = {'dispatch_path': str(file),
+                                'dispatch_sha256': hashlib.sha256(file.read_bytes()).hexdigest() if file.exists() else None,
+                                'worktrees': records(repo)}
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     with project_lock(repo):
         caller = owner()
@@ -344,8 +460,6 @@ def main():
             print(json.dumps(state, ensure_ascii=False, indent=2))
             return
         if args.action == 'grant':
-            if state:
-                flush_audit(repo, state)
             if (args.extra < 1 or not 0 < args.hours <= 24 or not args.goal.strip()
                     or not args.reason.strip() or not args.checkpoint.strip()):
                 raise RuntimeError('grant requires positive extra, goal, reason, checkpoint, and 0 < hours <= 24')
@@ -354,12 +468,14 @@ def main():
             if pending(repo):
                 raise RuntimeError('unverified dispatch must be reconciled before granting capacity')
             base = configured_limit(args.project)
+            previous = state
+            old_pending = [dict(event) for event in (previous or {}).get('audit', []) if not event.get('delivered')]
             state = {'version': 1, 'status': 'active', 'project': args.project, 'repo': str(repo),
                      'config': list(fingerprint()), 'base_limit': base, 'limit': base + args.extra,
                      'owner': caller, 'goal': args.goal, 'reason': args.reason,
                      'checkpoint': args.checkpoint, 'created': datetime.now(timezone.utc).isoformat(),
                      'expires': (datetime.now(timezone.utc) + timedelta(hours=args.hours)).isoformat(),
-                     'reservation': None, 'completed': [], 'previous': state}
+                     'reservation': None, 'completed': [], 'audit': old_pending, 'previous': previous}
             details = {'goal': args.goal, 'reason': args.reason, 'checkpoint': args.checkpoint,
                        'base_limit': base, 'limit': state['limit'], 'expires': state['expires']}
         elif args.action == 'rebind':
@@ -375,13 +491,17 @@ def main():
                     or any(state['owner'].get(k) != caller.get(k) for k in ('host', 'host_id'))
                     or datetime.fromisoformat(state['expires']) > datetime.now(timezone.utc)):
                 raise RuntimeError('recovery requires an expired lease from a different Run on the same host')
-            workers = worker_evidence(state['owner']['run'])
-            if state.get('reservation'):
-                evidence = reconcile_absent(repo, state, workers)
+            if args.manual_evidence:
+                evidence = manual_evidence(repo, state, caller, args)
+                workers = evidence['worker_check']
             else:
-                if pending(repo):
-                    raise RuntimeError('unverified dispatch must be reconciled before recovery')
-                evidence = None
+                workers = worker_evidence(state['owner']['run'])
+                if state.get('reservation'):
+                    evidence = reconcile_absent(repo, state, workers)
+                else:
+                    if pending(repo):
+                        raise RuntimeError('unverified dispatch must be reconciled before recovery')
+                    evidence = None
             state['status'] = 'released'
             state['released'] = datetime.now(timezone.utc).isoformat()
             state['config_at_release'] = list(fingerprint())
@@ -393,6 +513,13 @@ def main():
             if not state or state['status'] != 'active' or state['project'] != args.project or state['owner'] != caller:
                 raise RuntimeError('only the owning Run may reconcile its lease')
             reservation = state.get('reservation')
+            if args.manual_evidence:
+                if not reservation and not pending(repo):
+                    raise RuntimeError('no pending dispatch or reservation to reconcile')
+                details = {'manual_evidence': manual_evidence(repo, state, caller, args)}
+                record_decision(repo, state, caller, 'reconcile', details)
+                print(json.dumps(state, ensure_ascii=False, indent=2))
+                return
             if not reservation:
                 raise RuntimeError('no capacity reservation requires reconciliation')
             if args.absent:

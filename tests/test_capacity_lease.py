@@ -1,5 +1,6 @@
 """Run capacity integration tests: temporary repositories and in-process Orca doubles."""
 import argparse
+import hashlib
 from contextlib import redirect_stdout
 from io import StringIO
 import json
@@ -354,6 +355,122 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(argv[argv.index('--to') + 1], 'run:run_responsible')
         self.assertEqual(argv[argv.index('--retry-request') + 1], 'event-stable')
         self.audit.start()
+
+    def manual_flags(self):
+        file = self.repo / '.git/awo/dispatch.json'
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        flags = ['--manual-evidence', 'Reviewed Orca requests, process exit, Git worktrees, and worker inventory.',
+                 '--confirm-stopped', '--confirm-absent', '--confirm-workers', '--dispatch-sha256', digest]
+        reservation = cap.read(self.repo).get('reservation')
+        if reservation:
+            flags += ['--reservation-id', reservation['id']]
+        return flags
+
+    def test_manual_reconcile_submitted_reservation_records_operator_evidence(self):
+        self.grant()
+        self.launch('uncertain', fail=True)
+        flags = self.manual_flags()
+        with patch.object(cap, 'worker_evidence', return_value=[]):
+            self.command('reconcile', 'sample', *flags)
+        state = cap.read(self.repo)
+        self.assertIsNone(state['reservation'])
+        evidence = state['manual_recoveries'][-1]
+        self.assertEqual(evidence['kind'], 'operator_attested')
+        self.assertEqual(evidence['worker_check']['state'], 'observed')
+        self.assertIn('not independent Orca proof', evidence['limitation'])
+        self.assertEqual(state['audit'][-1]['run'], self.caller['run'])
+        self.assertEqual(json.loads((self.repo / '.git/awo/dispatch.json').read_text())['state'], 'reconciled')
+
+    def test_manual_reconcile_pending_before_reservation(self):
+        self.grant()
+        with patch.object(cap, 'reserve', side_effect=RuntimeError('crash before reserve')):
+            with self.assertRaisesRegex(RuntimeError, 'crash before reserve'):
+                self.launch('not-reserved')
+        self.assertIsNone(cap.read(self.repo)['reservation'])
+        with patch.object(cap, 'worker_evidence', return_value=[]):
+            self.command('reconcile', 'sample', *self.manual_flags())
+        self.assertIsNone(cap.pending(self.repo))
+
+    def test_manual_evidence_rejects_wrong_identity_and_existing_worker(self):
+        self.grant()
+        self.launch('uncertain', fail=True)
+        flags = self.manual_flags()
+        wrong = list(flags)
+        wrong[wrong.index('--dispatch-sha256') + 1] = 'incorrect'
+        with patch.object(cap, 'worker_evidence', return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, 'exact reviewed dispatch'):
+                self.command('reconcile', 'sample', *wrong)
+            with self.assertRaisesRegex(RuntimeError, 'all three'):
+                self.command('reconcile', 'sample', '--manual-evidence', 'Reviewed all relevant resources carefully')
+        workers = [{'dispatch': 'ctx_live', 'workspace': str(self.root / 'uncertain'), 'verdict': 'live'}]
+        with patch.object(cap, 'worker_evidence', return_value=workers):
+            with self.assertRaisesRegex(RuntimeError, 'matching worker exists'):
+                self.command('reconcile', 'sample', *flags)
+        self.assertIsNotNone(cap.read(self.repo)['reservation'])
+
+    def test_deleted_old_run_manual_recovery_and_preserved_failed_audit(self):
+        self.grant()
+        self.launch('uncertain', fail=True)
+        state = cap.read(self.repo)
+        state['expires'] = '2000-01-01T00:00:00+00:00'
+        state['audit'][0]['delivered'] = False
+        cap.save(self.repo, state)
+        old_event = state['audit'][0]['id']
+        new = {**self.caller, 'run': 'run_new', 'coordinator': 'term_new'}
+        def unavailable_old(event):
+            if event['run'] == 'run_owner':
+                raise RuntimeError('old Run deleted')
+        with patch.object(cap, 'owner', return_value=new), patch.object(cap, 'emit', side_effect=unavailable_old), \
+                patch.object(cap, 'worker_evidence', side_effect=RuntimeError('old Run unavailable')):
+            self.command('recover', 'sample', *self.manual_flags())
+            recovered = cap.read(self.repo)
+            self.assertEqual(recovered['status'], 'released')
+            self.assertEqual(recovered['recovery']['absence']['worker_check']['state'], 'unverifiable')
+            self.grant(1)
+            current = cap.read(self.repo)
+            pending = [event for event in current['audit'] if not event['delivered']]
+            self.assertEqual([event['id'] for event in pending], [old_event])
+            self.assertTrue(current['audit'][-1]['delivered'])
+            with self.assertRaisesRegex(RuntimeError, 'audit delivery is pending'):
+                self.command('sync', 'sample')
+        self.assertEqual(cap.read(self.repo)['status'], 'active')
+
+    def test_manual_recovery_retries_after_dispatch_reconciled_but_before_release(self):
+        self.grant()
+        self.launch('uncertain', fail=True)
+        state = cap.read(self.repo)
+        state['expires'] = '2000-01-01T00:00:00+00:00'
+        cap.save(self.repo, state)
+        flags = self.manual_flags()
+        new = {**self.caller, 'run': 'run_new', 'coordinator': 'term_new'}
+        with patch.object(cap, 'owner', return_value=new), patch.object(cap, 'worker_evidence', return_value=[]):
+            with patch.object(cap, 'record_decision', side_effect=RuntimeError('simulated crash')):
+                with self.assertRaisesRegex(RuntimeError, 'simulated crash'):
+                    self.command('recover', 'sample', *flags)
+            self.assertEqual(cap.read(self.repo)['status'], 'active')
+            self.assertIsNone(cap.pending(self.repo))
+            self.command('recover', 'sample', *flags)
+        self.assertEqual(cap.read(self.repo)['status'], 'released')
+
+    def test_manual_recovery_retries_after_staging_before_dispatch_write(self):
+        self.grant()
+        self.launch('uncertain', fail=True)
+        flags = self.manual_flags()
+        original = cap.durable_save
+        def crash_dispatch(path, value):
+            if path.name == 'dispatch.json':
+                raise OSError('simulated crash')
+            return original(path, value)
+        with patch.object(cap, 'worker_evidence', return_value=[]):
+            with patch.object(cap, 'durable_save', side_effect=crash_dispatch):
+                with self.assertRaisesRegex(OSError, 'simulated crash'):
+                    self.command('reconcile', 'sample', *flags)
+            self.assertIsNone(cap.read(self.repo)['reservation'])
+            self.assertIsNotNone(cap.pending(self.repo))
+            self.command('reconcile', 'sample', *flags)
+        self.assertIsNone(cap.pending(self.repo))
+        self.assertTrue(any(not e['delivered'] for e in cap.read(self.repo)['audit']))
+        self.command('sync', 'sample')
 
 
 if __name__ == '__main__':
