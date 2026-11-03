@@ -21,8 +21,8 @@ review, session absence, process absence, or removal eligibility.
 
 Jake authorizes Studio capacity for actual independent parallel tasks and local
 `main` integration followed by safe cleanup after testing and independent review.
-Follow the [capacity procedure](request-entry.md#temporary-orchestration-capacity),
-including its implementation-availability notice; the Run-scoped overlay does
+Follow the [capacity procedure](request-entry.md#temporary-orchestration-capacity);
+the Run-scoped overlay does
 not edit the registry. Record the owner, limit and recovery checkpoint, use
 official AWO flows, and release or reconcile the overlay at close-out. Never
 overwrite another Run or remove a protected worktree to meet the original limit.

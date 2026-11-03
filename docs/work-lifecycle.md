@@ -159,10 +159,14 @@ draft·자기 세션 보호와 인계 저장/재검증을 거쳐 닫는다. 종�
 완료 검토 확인에 한해 대체되고, 사용 중이거나 불명확하면 보류한다. `lsof`는 이후 새
 프로세스나 파일이 생기지 않는다는 보장은 아니다.
 
-**통합 전 주의:** `task finish --reviewed-cleanup` parser와 `awo capacity`는 별도 브랜치
-커밋 `161e601`에서 확인했으며 현재 cleanup 브랜치에는 없다. 두 구현을 통합하고 도움말을
-확인하기 전에는 해당 명령을 실행 가능한 것으로 가정하지 않는다. 자세한 용량과 복구 절차는
-[request entry](request-entry.md#temporary-orchestration-capacity)를 따른다.
+독립 리뷰와 로컬 `main` 통합 및 프로세스 확인을 마친 완료 작업에는 다음과 같이 명시한다.
+
+```bash
+awo task finish app task-ID --apply --cleanup --reviewed-cleanup --processes-checked
+```
+
+다른 설치본이나 실행 중인 세션에 이 parser가 자동 반영됐다고 가정하지 않는다. 해당 CLI
+도움말을 확인하고, 용량과 복구 절차는 [request entry](request-entry.md#temporary-orchestration-capacity)를 따른다.
 기본 작업판은 상세 정리 검사를 하지 않으며 `board --cleanup`은 프로젝트당 한 번 검사한다.
 
 ```bash

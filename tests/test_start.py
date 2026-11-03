@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -24,6 +25,11 @@ class DispatchTests(unittest.TestCase):
         self.g('commit', '--allow-empty', '-qm', 'initial')
         self.wt = self.root / 'worker'
         self.g('worktree', 'add', '-qb', 'worker', str(self.wt))
+        registry = self.root / 'projects.yaml'
+        registry.write_text(f'projects:\n  test:\n    path: "{self.repo}"\n    base_ref: "HEAD"\n    max_worktrees: 9\n')
+        registry_env = patch.dict(os.environ, {'AWO_PROJECTS_FILE': str(registry)})
+        registry_env.start()
+        self.addCleanup(registry_env.stop)
         self.args = start.argparse.Namespace(new_session=False, project='test', task='worker', agent='codex', goal='Implement $(false) safely', worktree=str(self.wt))
 
     def tearDown(self):

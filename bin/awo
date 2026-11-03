@@ -34,7 +34,8 @@ Usage:
   awo disk check [PATH] [--notify] [--json] [threshold options]
   awo disk launchd install|uninstall [PATH] [--interval-seconds N] [--apply]
   awo --version
-  awo cleanup <project> [--worktree PATH | --all-safe] [--apply] [--json]
+  awo cleanup <project> [--worktree PATH | --all-safe] [--apply --reviewed-cleanup --processes-checked] [--json]
+    Apply requires caller-confirmed independent review and process checks for every selected completed task.
   awo help
 EOF
 }

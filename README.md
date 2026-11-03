@@ -118,11 +118,16 @@ device-only binding drift. See [the lifecycle guide](docs/work-lifecycle.md).
 ./bin/awo cleanup myapp
 ```
 
-After reviewing the preview, apply cleanup with:
+After testing, independent review, local `main` integration and checking
+processes, the caller can request cleanup of the exact completed task with:
 
 ```bash
-./bin/awo cleanup myapp --worktree /absolute/path/to/task-worktree --apply
+./bin/awo cleanup myapp --worktree /absolute/path/to/task-worktree --apply --reviewed-cleanup --processes-checked
 ```
+
+`REVIEW_REQUIRED` is not a safety verdict. The caller's review and process
+confirmations do not prove future inactivity; AWO preserves ignored/untracked
+data and refuses uncertain cases. See [the safety model](docs/safety-model.md).
 
 ## Architecture
 
@@ -136,7 +141,7 @@ flowchart TD
     W --> V[Run project checks + awo finish]
     V --> M[Human or external workflow: review and merge]
     M --> P[awo cleanup: preview]
-    P --> G{Apply requested and Git checks pass?}
+    P --> G{Reviewed task, Git, session and process checks pass?}
     G -->|Yes| D[Remove eligible worktree without force]
     G -->|No| K[Keep worktree]
 ```
@@ -145,17 +150,18 @@ AWO supplies scripts and policy. The human or supervising agent coordinates goal
 
 ## Safety
 
-> If safety cannot be proven from Git state, preserve the work.
+> If safety cannot be proven, preserve the work.
 
-Cleanup is **dry-run by default**. Applying it requires `--worktree <exact-path>`
-or explicit `--all-safe`. New and recently active worktrees remain protected,
-even with zero unique commits. AWO compares topology, patch equivalence and
+Cleanup is **dry-run by default**. Applying requires `--worktree <exact-path>`
+or `--all-safe`, plus `--reviewed-cleanup` and `--processes-checked`. A unique
+completed task with current executed validation is required. A reviewed completion
+may replace the age gate but not other protections. AWO compares topology, patch equivalence and
 final tree differences separately; a nonzero final diff prevents removal.
 Dirty state, artifacts, tracked runtime and incomplete evidence block cleanup.
 Removal uses Git without force and preserves branches.
 
 Unknown creation time is treated conservatively: protection starts when AWO
-first discovers the worktree. Defaults are 24 hours ACTIVE and 72 hours
+first discovers the worktree. Audit defaults are 24 hours ACTIVE and 72 hours
 ACTIVE_IDLE for a clean checkout. Inspection does not certify semantic
 identity or verified archival. See the [v0.2 roadmap](ROADMAP.md) for limits.
 

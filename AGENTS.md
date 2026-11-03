@@ -78,7 +78,7 @@ parallel work and local `main` integration followed by safe cleanup after testin
 and independent review. Do not ask again for those actions within the authorized
 task. Inspect reuse and overlap first; do not create speculative worktrees. Follow
 the [capacity and close-out procedure](docs/request-entry.md#temporary-orchestration-capacity),
-including its implementation-availability notice, Run record and release/recovery.
+including its Run record and release/recovery.
 Keep the configured limit and use official AWO flows; never bypass the cap or
 overwrite another Run. Preserve excess or in-use worktrees when capacity is released.
 

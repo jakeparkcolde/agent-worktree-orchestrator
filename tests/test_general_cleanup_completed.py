@@ -55,6 +55,14 @@ class GeneralCleanupTests(unittest.TestCase):
         self.assertTrue(json.loads(result.stdout)['worktrees'][0]['removed'])
         self.assertFalse(self.path.exists())
 
+    def test_task_finish_cli_reviewed_parser_and_cleanup(self):
+        if not completion.processes_absent(str(self.path)):
+            self.skipTest('lsof cannot prove the temporary path is unheld')
+        result = self.f.cli('task', 'finish', 'secretary', self.case.task['id'], '--apply', '--cleanup',
+                            '--reviewed-cleanup', '--processes-checked', '--json')
+        self.assertEqual(json.loads(result.stdout)['cleanup']['state'], 'removed')
+        self.assertFalse(self.path.exists())
+
     def test_cleanup_uses_local_main_without_remote(self):
         self.f.git('remote', 'remove', 'origin')
         code, data = self.cleanup('--worktree', str(self.path), '--apply', '--reviewed-cleanup', '--processes-checked')

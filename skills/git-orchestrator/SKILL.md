@@ -92,8 +92,8 @@ Jake authorizes temporary capacity for actual independent parallel Studio tasks
 and local `main` integration followed by safe cleanup after testing and independent
 review. No repeat approval is needed for these actions within the authorized task;
 push, deployment, operations and stricter project/risk rules remain separate.
-Follow [the capacity procedure](../../docs/request-entry.md#temporary-orchestration-capacity),
-including its implementation-availability notice. Inspect reuse and overlap,
+Follow [the capacity procedure](../../docs/request-entry.md#temporary-orchestration-capacity).
+Inspect reuse and overlap,
 record owner, goal, limits and checkpoint in the Run, and use the smallest needed
 Run-scoped capacity overlay and official AWO creation flow. Do not edit the
 registry to bypass capacity or overwrite another Run. Release or reconcile at
