@@ -149,6 +149,8 @@ def inspect(path, base, record, primary, meta, now, thresholds, local_completed=
 
 def remove_checked(repo, base, row, primary, meta, thresholds, *, local_completed=False, reviewed_completed=False, guard=None):
     """Shared non-force removal path; every caller must pass fresh audit gates."""
+    if local_completed and not reviewed_completed:
+        raise RuntimeError('completed-worktree cleanup requires caller-confirmed independent review')
     path = row['path']
     current = {r['worktree']: r for r in records(repo)}
     fresh = inspect(path, base, current.get(path, {'prunable': ''}), primary,

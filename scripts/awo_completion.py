@@ -349,6 +349,8 @@ def finish(args, repo, file, tasks, task):
                    'review': 'caller asserted independent review' if reviewed else 'not asserted'}
         remove_invoked = False
         try:
+            if not reviewed:
+                raise RuntimeError('완료 작업 정리에는 호출자의 독립 검토 확인 --reviewed-cleanup이 필요합니다.')
             # This is deliberately a separate, task-bound local-main check. The
             # normal audit/cleanup path retains its configured-base semantics.
             base = 'refs/heads/main'
