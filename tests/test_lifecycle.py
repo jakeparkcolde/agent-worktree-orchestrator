@@ -16,7 +16,18 @@ class LifecycleTests(RequestTests):
         text = text.replace("elif a[:2] == ['worktree', 'create']:", '''elif a[:2] == ['terminal', 'list']:
     if os.environ.get('TEST_AUTO_SESSIONS') and pathlib.Path(os.environ['TEST_SESSION']).exists():
         os.environ['TEST_TERMINALS'] = json.dumps({'terminals': [{'handle': 't1', 'worktreePath': pathlib.Path(os.environ['TEST_SESSION']).read_text(), 'connected': True, 'agentIdentity': 'codex'}]})
-    print('{"terminals": []}' if pathlib.Path(os.environ['TEST_SESSION'] + '.closed').exists() else os.environ.get('TEST_TERMINALS', '{"terminals": []}'))
+    raw = '{"terminals": []}' if pathlib.Path(os.environ['TEST_SESSION'] + '.closed').exists() else os.environ.get('TEST_TERMINALS', '{"terminals": []}')
+    try:
+        result = json.loads(raw)
+        if isinstance(result, dict) and isinstance(result.get('terminals'), list):
+            result.setdefault('hostScope', {'hostIds': ['local'], 'omittedHostIds': []})
+            result.setdefault('totalCount', len(result['terminals']))
+            result.setdefault('truncated', False)
+            for row in result['terminals']:
+                if isinstance(row, dict): row.setdefault('executionHostId', 'local')
+        print(json.dumps(result))
+    except (ValueError, TypeError):
+        print(raw)
 elif a[:2] == ['terminal', 'wait']:
     print(json.dumps({'result': {'wait': {'satisfied': os.environ.get('TEST_BUSY') != '1'}}}))
 elif a[:2] == ['terminal', 'read']:

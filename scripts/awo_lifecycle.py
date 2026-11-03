@@ -41,8 +41,21 @@ def session_snapshot():
     try:
         data = payload(orca('terminal', 'list'))
         rows = data.get('terminals')
-        if not isinstance(rows, list) or data.get('truncated') or any(
-                not isinstance(r, dict) or not r.get('worktreePath') or not r.get('handle') for r in rows):
+        scope = data.get('hostScope')
+        hosts = scope.get('hostIds') if isinstance(scope, dict) else None
+        omitted = scope.get('omittedHostIds') if isinstance(scope, dict) else None
+        if (not isinstance(rows, list) or data.get('truncated') is not False
+                or type(data.get('totalCount')) is not int or data['totalCount'] != len(rows)
+                or not isinstance(scope, dict) or set(scope) != {'hostIds', 'omittedHostIds'}
+                or not isinstance(hosts, list) or 'local' not in hosts
+                or any(not isinstance(h, str) or not h.strip() for h in hosts)
+                or len(set(hosts)) != len(hosts) or not isinstance(omitted, list) or omitted
+                or any(not isinstance(r, dict) or not isinstance(r.get('worktreePath'), str)
+                       or not r['worktreePath'].strip() or not Path(r['worktreePath']).is_absolute()
+                       or not isinstance(r.get('handle'), str) or not r['handle'].strip()
+                       or not isinstance(r.get('executionHostId'), str)
+                       or r['executionHostId'] not in hosts for r in rows)
+                or len({r['handle'] for r in rows}) != len(rows)):
             raise RuntimeError('불완전한 터미널 목록')
         return {'state': 'known', 'terminals': rows}
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):

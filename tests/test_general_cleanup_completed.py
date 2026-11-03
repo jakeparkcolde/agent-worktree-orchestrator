@@ -122,6 +122,25 @@ class GeneralCleanupTests(unittest.TestCase):
         self.assertEqual(code, 1, data)
         self.assertTrue(self.path.exists())
 
+    def test_omitted_remote_host_blocks_single_and_bulk(self):
+        self.f.env['TEST_TERMINALS'] = json.dumps({
+            'terminals': [], 'totalCount': 0, 'truncated': False,
+            'hostScope': {'hostIds': ['local'], 'omittedHostIds': ['offline-host']}})
+        for selection in (('--worktree', str(self.path)), ('--all-safe',)):
+            with self.subTest(selection=selection):
+                code, data = self.cleanup(*selection, '--apply', '--reviewed-cleanup', '--processes-checked')
+                self.assertEqual(code, 1, data)
+                self.assertTrue(self.path.exists())
+
+    def test_omitted_remote_host_blocks_task_finish(self):
+        self.f.env['TEST_TERMINALS'] = json.dumps({
+            'terminals': [], 'totalCount': 0, 'truncated': False,
+            'hostScope': {'hostIds': ['local'], 'omittedHostIds': ['offline-host']}})
+        result = self.f.cli('task', 'finish', 'secretary', self.case.task['id'], '--apply', '--cleanup',
+                            '--reviewed-cleanup', '--processes-checked', '--json')
+        self.assertEqual(json.loads(result.stdout)['cleanup']['last_attempt']['state'], 'pending')
+        self.assertTrue(self.path.exists())
+
     def test_real_cli_refuses_active_session_for_single_and_bulk(self):
         self.f.env['TEST_TERMINALS'] = json.dumps({'terminals': [
             {'handle': 'other', 'worktreePath': str(self.path), 'connected': True}]})
@@ -154,9 +173,32 @@ class GeneralCleanupTests(unittest.TestCase):
 
     def test_validation_snapshot_change_preserves_work(self):
         (self.path / 'code.txt').write_text('new user data')
+        for selection in (('--worktree', str(self.path)), ('--all-safe',)):
+            with self.subTest(selection=selection):
+                code, data = self.cleanup(*selection, '--apply', '--reviewed-cleanup', '--processes-checked')
+                self.assertEqual(code, 1, data)
+                self.assertEqual((self.path / 'code.txt').read_text(), 'new user data')
+
+    def test_completed_task_ignored_data_refuses_cleanup(self):
+        (self.f.repo / '.git/info/exclude').write_text('private.secret\n')
+        secret = self.path / 'private.secret'
+        secret.write_bytes(b'private fixture')
+        for selection in (('--worktree', str(self.path)), ('--all-safe',)):
+            with self.subTest(selection=selection):
+                code, data = self.cleanup(*selection, '--apply', '--reviewed-cleanup', '--processes-checked')
+                self.assertEqual(code, 1, data)
+                self.assertEqual(secret.read_bytes(), b'private fixture')
+
+    def test_exact_target_preserves_another_completed_task(self):
+        other = self.f.root / 'other-completed'
+        self.f.git('worktree', 'add', '-b', 'other-completed', str(other))
+        task = self.f.obj('task', 'import', 'secretary', '다른 완료 작업', '--worktree', str(other))
+        self.f.finish(task, '--apply', '--validate', 'true')
         code, data = self.cleanup('--worktree', str(self.path), '--apply', '--reviewed-cleanup', '--processes-checked')
-        self.assertEqual(code, 1, data)
-        self.assertEqual((self.path / 'code.txt').read_text(), 'new user data')
+        self.assertEqual(code, 0, data)
+        self.assertFalse(self.path.exists())
+        self.assertTrue(other.exists())
+        self.assertEqual((other / 'code.txt').read_text(), 'local work\n')
 
     def test_finish_preview_does_not_suggest_unguarded_cleanup(self):
         preview = self.f.finish(self.case.task, '--cleanup')
