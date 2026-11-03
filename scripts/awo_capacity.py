@@ -268,6 +268,7 @@ def manual_evidence(repo, state, caller, args):
     current = pending(repo)
     intent = None
     digest = None
+    prior = None
     if reservation or current:
         try:
             raw = file.read_bytes()
@@ -282,10 +283,15 @@ def manual_evidence(repo, state, caller, args):
             if reservation and (args.reservation_id != reservation.get('id')
                                 or reservation.get('task') != intent['task']):
                 raise RuntimeError('provide the exact reviewed reservation ID')
-            if not reservation and args.reservation_id and not any(
-                    e.get('dispatch_sha256') == digest and (e.get('reservation') or {}).get('id') == args.reservation_id
-                    and e.get('by') == caller for e in state.get('manual_recoveries', [])):
-                raise RuntimeError('reservation ID does not match a staged recovery')
+            if not reservation:
+                prior = next((e for e in reversed(state.get('manual_recoveries', []))
+                              if e.get('dispatch_sha256') == digest
+                              and (e.get('reservation') or {}).get('id') == args.reservation_id
+                              and e.get('by') == caller), None)
+                if args.reservation_id and not prior:
+                    raise RuntimeError('reservation ID does not match a staged recovery')
+                if prior and prior.get('text') != args.manual_evidence.strip():
+                    raise RuntimeError('staged recovery evidence does not match')
             rows = records(repo)
             task = intent['task']
             matches = lambda value: bool(re.fullmatch(re.escape(task) + r'(?:-\d+)?', value))
@@ -303,16 +309,23 @@ def manual_evidence(repo, state, caller, args):
     else:
         rows = records(repo)
         if args.dispatch_sha256 or args.reservation_id:
-            prior = next((e for e in reversed(state.get('manual_recoveries', []))
-                          if e.get('dispatch_sha256') == args.dispatch_sha256
-                          and (e.get('reservation') or {}).get('id') == args.reservation_id
-                          and e.get('by') == caller), None)
             try:
                 completed = json.loads(file.read_text())
+                prior = next((e for e in state.get('manual_recoveries', [])
+                              if e == completed.get('capacity_manual_recovery')
+                              and e.get('dispatch_sha256') == args.dispatch_sha256
+                              and (e.get('reservation') or {}).get('id') == args.reservation_id
+                              and e.get('by') == caller), None)
                 if (not prior or completed.get('state') != 'reconciled'
+                        or not isinstance(completed.get('receipt', {}), dict)
                         or completed.get('capacity_manual_recovery') != prior
+                        or prior.get('text') != args.manual_evidence.strip()
                         or rows != prior.get('worktrees')):
                     raise ValueError()
+                for path in (completed.get('path'), completed.get('receipt', {}).get('path')):
+                    if path is not None and (not isinstance(path, str) or not Path(path).is_absolute()
+                                             or os.path.lexists(path) or any(r['worktree'] == path for r in rows)):
+                        raise ValueError()
                 task = completed.get('task')
                 if not isinstance(task, str) or any(re.fullmatch(re.escape(task) + r'(?:-\d+)?',
                         str(w['workspace']).split('::')[-1].rstrip('/').split('/')[-1]) for w in workers):
@@ -320,19 +333,28 @@ def manual_evidence(repo, state, caller, args):
             except (OSError, ValueError, TypeError, KeyError):
                 raise RuntimeError('no pending or matching previously verified recovery identity')
             return prior
-    evidence = {'kind': 'operator_attested', 'by': caller, 'text': args.manual_evidence.strip(),
+    evidence = prior or {'kind': 'operator_attested', 'by': caller, 'text': args.manual_evidence.strip(),
                 'confirm_stopped': True, 'confirm_absent': True, 'confirm_workers': True,
                 'worker_check': worker_check, 'worktrees': rows, 'dispatch_sha256': digest,
                 'reservation': reservation, 'checked_at': datetime.now(timezone.utc).isoformat(),
                 'limitation': 'Operator assertions are not independent Orca proof; external creation may race.'}
-    state.setdefault('manual_recoveries', []).append(evidence)
-    state['reservation'] = None
-    event = stage_decision(repo, state, caller, 'manual-recovery-evidence', evidence)
+    if prior:
+        if rows != prior.get('worktrees'):
+            raise RuntimeError('worktrees changed since the staged recovery; inspect before retry')
+        event = next((e for e in state.get('audit', []) if e.get('action') == 'manual-recovery-evidence'
+                      and e.get('details') == prior), None)
+        if event is None:
+            raise RuntimeError('staged recovery audit missing; preserve the dispatch')
+    else:
+        state.setdefault('manual_recoveries', []).append(evidence)
+        state['reservation'] = None
+        event = stage_decision(repo, state, caller, 'manual-recovery-evidence', evidence)
     if intent is not None:
         intent.update(state='reconciled', registration_pending=False, capacity_manual_recovery=evidence)
         durable_save(file, intent)
     try:
-        deliver_event(repo, state, event)
+        if not event.get('delivered'):
+            deliver_event(repo, state, event)
     except RuntimeError:
         pass  # The durable outbox retains the decision for a later sync.
     return evidence
@@ -486,6 +508,20 @@ def main():
             state['owner'] = caller
             details = {'previous_owner': state['owner_history'][-1]}
         elif args.action == 'recover':
+            if (state and state['status'] == 'released' and state['project'] == args.project
+                    and args.manual_evidence and state.get('recovery', {}).get('by') == caller):
+                prior = manual_evidence(repo, state, caller, args)
+                recovery = state['recovery']
+                if recovery.get('absence') != prior:
+                    raise RuntimeError('previous recovery evidence does not match')
+                existing = next((e for e in state.get('audit', []) if e.get('action') == 'recover'
+                                 and e.get('actor') == caller and e.get('details', {}).get('absence') == prior), None)
+                if not existing:
+                    raise RuntimeError('previous recovery audit missing; inspect before retry')
+                if not existing.get('delivered'):
+                    deliver_event(repo, state, existing)
+                print(json.dumps(state, ensure_ascii=False, indent=2))
+                return
             if (not state or state['status'] != 'active' or state['project'] != args.project
                     or state['owner']['run'] == caller['run']
                     or any(state['owner'].get(k) != caller.get(k) for k in ('host', 'host_id'))
@@ -514,10 +550,16 @@ def main():
                 raise RuntimeError('only the owning Run may reconcile its lease')
             reservation = state.get('reservation')
             if args.manual_evidence:
-                if not reservation and not pending(repo):
+                if not reservation and not pending(repo) and not args.dispatch_sha256:
                     raise RuntimeError('no pending dispatch or reservation to reconcile')
                 details = {'manual_evidence': manual_evidence(repo, state, caller, args)}
-                record_decision(repo, state, caller, 'reconcile', details)
+                existing = next((e for e in state.get('audit', []) if e.get('action') == 'reconcile'
+                                 and e.get('actor') == caller and e.get('details') == details), None)
+                if existing:
+                    if not existing.get('delivered'):
+                        deliver_event(repo, state, existing)
+                else:
+                    record_decision(repo, state, caller, 'reconcile', details)
                 print(json.dumps(state, ensure_ascii=False, indent=2))
                 return
             if not reservation:

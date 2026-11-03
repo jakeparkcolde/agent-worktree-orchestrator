@@ -469,8 +469,107 @@ class CapacityTests(unittest.TestCase):
             self.assertIsNotNone(cap.pending(self.repo))
             self.command('reconcile', 'sample', *flags)
         self.assertIsNone(cap.pending(self.repo))
-        self.assertTrue(any(not e['delivered'] for e in cap.read(self.repo)['audit']))
+        staged = [e for e in cap.read(self.repo)['audit'] if e['action'] == 'manual-recovery-evidence']
+        self.assertEqual(len(staged), 1)
+        self.assertTrue(staged[0]['delivered'])
         self.command('sync', 'sample')
+
+    def test_manual_recover_retries_repeated_crashes_at_both_checkpoints(self):
+        self.grant()
+        self.launch('uncertain', fail=True)
+        state = cap.read(self.repo)
+        state['expires'] = '2000-01-01T00:00:00+00:00'
+        cap.save(self.repo, state)
+        flags = self.manual_flags()
+        new = {**self.caller, 'run': 'run_new', 'coordinator': 'term_new'}
+        original = cap.durable_save
+        def crash_dispatch(path, value):
+            if path.name == 'dispatch.json':
+                raise OSError('dispatch crash')
+            return original(path, value)
+        with patch.object(cap, 'owner', return_value=new), patch.object(cap, 'worker_evidence', return_value=[]):
+            for _ in range(3):
+                with patch.object(cap, 'durable_save', side_effect=crash_dispatch):
+                    with self.assertRaisesRegex(OSError, 'dispatch crash'):
+                        self.command('recover', 'sample', *flags)
+            self.assertEqual(len(cap.read(self.repo)['manual_recoveries']), 1)
+            for _ in range(2):
+                with patch.object(cap, 'record_decision', side_effect=RuntimeError('release crash')):
+                    with self.assertRaisesRegex(RuntimeError, 'release crash'):
+                        self.command('recover', 'sample', *flags)
+            self.assertEqual(len(cap.read(self.repo)['manual_recoveries']), 1)
+            self.command('recover', 'sample', *flags)
+        self.assertEqual(cap.read(self.repo)['status'], 'released')
+
+    def test_manual_reconcile_retries_repeated_crashes_and_is_idempotent(self):
+        self.grant()
+        self.launch('uncertain', fail=True)
+        flags = self.manual_flags()
+        original = cap.durable_save
+        def crash_dispatch(path, value):
+            if path.name == 'dispatch.json':
+                raise OSError('dispatch crash')
+            return original(path, value)
+        with patch.object(cap, 'worker_evidence', return_value=[]):
+            for _ in range(2):
+                with patch.object(cap, 'durable_save', side_effect=crash_dispatch):
+                    with self.assertRaisesRegex(OSError, 'dispatch crash'):
+                        self.command('reconcile', 'sample', *flags)
+            for _ in range(3):
+                with patch.object(cap, 'record_decision', side_effect=RuntimeError('decision crash')):
+                    with self.assertRaisesRegex(RuntimeError, 'decision crash'):
+                        self.command('reconcile', 'sample', *flags)
+            self.command('reconcile', 'sample', *flags)
+            self.command('reconcile', 'sample', *flags)
+            changed = list(flags)
+            changed[changed.index('--manual-evidence') + 1] = 'A different set of purported verification facts.'
+            with self.assertRaisesRegex(RuntimeError, 'previously verified'):
+                self.command('reconcile', 'sample', *changed)
+        state = cap.read(self.repo)
+        self.assertEqual(len(state['manual_recoveries']), 1)
+        self.assertEqual(sum(e['action'] == 'reconcile' for e in state['audit']), 1)
+
+    def test_manual_recover_retries_after_release_with_undelivered_audit(self):
+        self.grant()
+        self.launch('uncertain', fail=True)
+        state = cap.read(self.repo)
+        state['expires'] = '2000-01-01T00:00:00+00:00'
+        cap.save(self.repo, state)
+        flags = self.manual_flags()
+        new = {**self.caller, 'run': 'run_new', 'coordinator': 'term_new'}
+        def flaky(event):
+            if event['action'] == 'recover':
+                raise RuntimeError('audit unavailable')
+        with patch.object(cap, 'owner', return_value=new), patch.object(cap, 'worker_evidence', return_value=[]):
+            with patch.object(cap, 'emit', side_effect=flaky):
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, 'audit delivery is pending'):
+                        self.command('recover', 'sample', *flags)
+            self.command('recover', 'sample', *flags)
+            self.command('recover', 'sample', *flags)
+        state = cap.read(self.repo)
+        events = [e for e in state['audit'] if e['action'] == 'recover']
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0]['delivered'])
+
+    def test_manual_recover_existing_duplicate_evidence_uses_dispatch_record(self):
+        self.grant()
+        self.launch('uncertain', fail=True)
+        state = cap.read(self.repo)
+        state['expires'] = '2000-01-01T00:00:00+00:00'
+        cap.save(self.repo, state)
+        flags = self.manual_flags()
+        new = {**self.caller, 'run': 'run_new', 'coordinator': 'term_new'}
+        with patch.object(cap, 'owner', return_value=new), patch.object(cap, 'worker_evidence', return_value=[]):
+            with patch.object(cap, 'record_decision', side_effect=RuntimeError('release crash')):
+                with self.assertRaisesRegex(RuntimeError, 'release crash'):
+                    self.command('recover', 'sample', *flags)
+            state = cap.read(self.repo)
+            duplicate = dict(state['manual_recoveries'][0], checked_at='2001-01-01T00:00:00+00:00')
+            state['manual_recoveries'].append(duplicate)
+            cap.save(self.repo, state)
+            self.command('recover', 'sample', *flags)
+        self.assertEqual(cap.read(self.repo)['status'], 'released')
 
 
 if __name__ == '__main__':
