@@ -5,8 +5,9 @@
 Copy `projects.example.yaml` to `projects.yaml` and use absolute repository
 paths. `AWO_PROJECTS_FILE` selects a different registry. Existing flat v0.1
 entries remain valid. Optional flat fields are `active_hours: 24`,
-`recent_hours: 72`, and `stale_hours: 168`; protection cannot be reduced below
-24/72 hours. `max_worktrees` includes the primary checkout.
+`recent_hours: 72`, and `stale_hours: 168`; configured protection cannot be
+reduced below 24/72 hours. A reviewed completed-task cleanup may replace the
+time gate, but not the other protections. `max_worktrees` includes the primary checkout.
 
 ## Inspect and start
 
@@ -20,8 +21,8 @@ entries remain valid. Optional flat fields are `active_hours: 24`,
 
 Audit reports topology, patch and final-tree evidence separately. Discovery
 records local metadata in the Git common directory, including worktrees created
-outside AWO. Audit/watch use existing local refs and do not fetch; cleanup
-application fetches `origin` before assessing removal. Unknown age starts at first observation. Old commits do not bypass
+outside AWO. Audit/watch use the configured local ref and do not fetch; cleanup
+checks local `refs/heads/main` without an origin fetch. Unknown age starts at first observation. Old commits do not bypass
 new-worktree protection. Orca detection is a path-based inference.
 
 Reuse an existing worktree when continuing the same goal. `start` still uses
@@ -83,18 +84,33 @@ Preview all worktrees or select one:
 ./bin/awo cleanup myapp --worktree /absolute/path/to/task-worktree
 ```
 
-Apply to an explicitly selected worktree, or explicitly opt into all safe ones:
+After testing and independent review, confirm the exact completed task and
+processes, then apply to one selected worktree or explicitly select all candidates:
 
 ```bash
-./bin/awo cleanup myapp --worktree /absolute/path/to/task-worktree --apply
-./bin/awo cleanup myapp --all-safe --apply
+./bin/awo cleanup myapp --worktree /absolute/path/to/task-worktree --apply --reviewed-cleanup --processes-checked
+./bin/awo cleanup myapp --all-safe --apply --reviewed-cleanup --processes-checked
 ```
 
-Bare `cleanup myapp --apply` is refused. Selection is not a safety override.
-Recently discovered or active worktrees remain protected, branches are retained,
-and any nonzero final diff blocks removal. Tracked runtime/artifact/scratch detection uses filename/path heuristics;
-all ignored/untracked files block removal regardless of their category. Review the reported
-reasons; there is no force-cleanup or verified archive command.
+Bare `cleanup myapp --apply` is refused. Both flags are caller confirmations;
+for `--all-safe`, confirm independent review for every selected completed task.
+Apply requires one matching completed task with current executed validation and
+rechecks identity, local-main HEAD containment, unique patches, final tree,
+sessions and processes. A `REVIEW_REQUIRED` preview is a Git candidate, not a
+complete safety verdict. Review confirmation is not automatic proof; process
+checks cannot prevent later activity. Preserve and investigate uncertain cases.
+
+The age gate may be replaced by the caller's review confirmation only in this
+completed-task path; other protections remain. Branches are retained and any
+nonzero final diff blocks removal. Tracked runtime/artifact/scratch detection
+uses path heuristics; all ignored/untracked files block removal. There is no
+verified archive command. Back up and hash-check data outside the worktree when
+needed, but do not force or bypass the CLI if it still refuses removal.
+
+The Studio capacity procedure and its current implementation status are in
+[request entry](request-entry.md#temporary-orchestration-capacity). Testing and
+independent review permit local `main` integration and safe cleanup within the
+authorized task; remote push, deployment and production changes remain separate.
 
 ## Watch
 

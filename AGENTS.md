@@ -20,9 +20,9 @@ The user's goal is product work. Git/worktree lifecycle management should be han
 5. `--no-parent` controls Orca lineage; it does not select the Git base.
 6. Set/use the configured repo `base_ref` for independent work.
 7. Do not create speculative worktrees for future tasks.
-8. Respect `max_worktrees`; temporary capacity requires the scoped authorization and Run record below.
+8. Respect `max_worktrees`; Studio capacity for actual independent parallel work is authorized and must use the scoped Run procedure below.
 9. Before creating a new worktree, inspect existing worktrees for overlap and cleanup candidates.
-10. Do not auto-delete dirty, unpushed, unique, or unmerged work.
+10. Do not auto-delete dirty, unique, unmerged, in-use, or uninspectable work.
 
 ## Coordinator and worker separation
 
@@ -71,24 +71,20 @@ Before work:
 8. detect overlap on shared files
 9. create a new worktree only when needed
 
-## Temporary orchestration capacity
+## Capacity and completed worktrees
 
-Only when the user has authorized extra worktrees for a specific orchestration
-goal may the coordinator temporarily adjust that project's `max_worktrees`.
-Before changing it, record the goal, authorization, original and temporary limits,
-reason, restoration checkpoint and responsible Run/coordinator in that Run.
-Inspect reuse and safe cleanup first; read-only review needs no extra worktree.
-Use the smallest necessary increase, then create through official AWO flows
-(`request`/`start`/`task start`), never direct Git/Orca creation to bypass the cap.
-Do not permanently raise limits or automatically change global settings.
+On the Studio, Jake authorizes the temporary capacity needed for actual independent
+parallel work and local `main` integration followed by safe cleanup after testing
+and independent review. Do not ask again for those actions within the authorized
+task. Inspect reuse and overlap first; do not create speculative worktrees. Follow
+the [capacity and close-out procedure](docs/request-entry.md#temporary-orchestration-capacity),
+including its implementation-availability notice, Run record and release/recovery.
+Keep the configured limit and use official AWO flows; never bypass the cap or
+overwrite another Run. Preserve excess or in-use worktrees when capacity is released.
 
-At the recorded checkpoint (including cancellation or failed dispatch), the
-responsible coordinator restores and verifies the original limit, previews
-cleanup, and applies official cleanup only to explicitly selected, authorized,
-safe targets. Preserve and record deferred worktrees, including those still in
-use; restoring the limit does not require deleting them. Completion grants
-neither deletion nor merge permission. Record restoration, cleanup results and
-remaining count in the Run; see [the full procedure](docs/request-entry.md#temporary-orchestration-capacity).
+This authorization does not include remote push, publishing, deployment, operating
+changes, or exceptions to stricter project/risk rules. Preserve uncertain data and
+never force a refused cleanup.
 
 ## Independent task
 
@@ -160,14 +156,15 @@ git clean -fd
 git push --force
 ```
 
-Application requires an explicit `--worktree` or `--all-safe` selection.
-Only remove a non-primary worktree when it is clean, its HEAD is fully contained
-in the configured base, it has no unpushed unique commits, and both patch-unique
-count and final tree diff are zero. Preserve newly discovered/recently active
-worktrees, artifacts, tracked runtime/scratch, ignored/untracked files and
-uninspectable state. Never infer safety from an old commit timestamp or a small
-diff. Keep branches after removing eligible worktrees. See the safety model for
-metadata and protection defaults.
+Application requires `--worktree` or `--all-safe`, `--reviewed-cleanup` and
+`--processes-checked`, plus a unique completed task and current executed
+validation. Verify local `main` contains HEAD, zero unique patches and zero
+final tree difference; check sessions and processes and preserve all ignored,
+untracked, dirty, artifact-bearing, locked or uncertain work. Review confirmation
+is the caller's assertion, not automatic proof. A reviewed completion may replace
+the age gate only after the other checks pass. Unpushed commits contained in local
+`main` need no push for this check. Keep branches and never force refusal; see
+the safety model for limits and recovery.
 
 ## Reporting
 

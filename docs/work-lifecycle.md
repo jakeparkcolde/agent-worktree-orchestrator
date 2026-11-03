@@ -112,10 +112,10 @@ release는 기록만 해제한다. 프로세스 kill/DB 변경/출력폴더 생�
 거점은 배분/검증 역할이고 구현은 정확한 경로에 연결된 독립 워커에서 한다.
 agent none은 worktree-only이며 거점 직접 구현 fallback을 허가하지 않는다.
 
-보관/완료는 정리 허가가 아니다. 기존 `awo cleanup app --worktree PATH` 미리보기와
-명시적인 `--apply`만 정리를 수행한다. `task finish --apply --cleanup`도 아래 조건에서
-기존 cleanup 명령을 호출한다. 기존 안전 gate가 재검사되고 branch는 보존된다.
-unknown은 안전으로 승격하지 않는다. 기본 조회로 삭제/종료/커밋/병합/발행하지 않는다.
+스튜디오에서 Jake는 승인된 작업의 완료·테스트·독립 리뷰 후 로컬 `main` 통합과 안전한
+정리를 상시 허용했다. 실행 전 정확한 대상과 안전 조건을 확인하며, `task finish`나
+`awo cleanup`의 기본 조회는 삭제하지 않는다. push·배포·운영 변경이나 더 엄격한 프로젝트
+규칙은 별개다. unknown을 안전으로 승격하지 않고 브랜치는 보존한다.
 
 ## 검증 증거를 남기는 마무리와 연결 복구
 
@@ -145,12 +145,24 @@ awo task finish app task-ID --apply --validate 'make test' \
 `--apply --reconcile-commit`으로 HEAD/tree/파일을 대조한 뒤 별도 호출에서 재검증한다.
 대조 호출 자체는 커밋하거나 창을 닫지 않는다.
 
-검증된 깨끗한 작업만 완료로 기록한다. 병합 여부는 로컬 configured base ref와 비교하며
-fetch·merge·push는 수행하지 않는다. `완료·병합대기`, `완료·정리대기`, `완료·정리됨`을
+검증된 깨끗한 작업만 완료로 기록한다. 일반 병합 미리보기는 로컬 configured base ref를
+사용하고, 실제 정리는 로컬 `refs/heads/main`을 검사한다. finish는 fetch·merge·push를
+수행하지 않는다. `완료·병합대기`, `완료·정리대기`, `완료·정리됨`을
 구분한다. `--close --next TEXT --processes-checked`를 명시한 경우에만 기존 idle·화면·
 draft·자기 세션 보호와 인계 저장/재검증을 거쳐 닫는다. 종료 실패는 완료 결과와 별도로
-미확인 또는 대기로 남긴다. 폴더 정리는 `--cleanup --processes-checked`까지 명시하고
-통합 확인, 세션 부재 및 기존 모든 cleanup 보호를 통과해야 한다.
+미확인 또는 대기로 남긴다. 폴더 정리는 `--cleanup --reviewed-cleanup --processes-checked`를
+명시하고 현재 실행 검증, local main 포함·고유 패치 및 최종 트리 차이 0, 세션 부재,
+`lsof` 검사와 자료 보존 조건을 통과해야 한다. `--reviewed-cleanup`은 호출자의 독립 리뷰
+확인이지 자동 검증 증거가 아니다. 일반 `cleanup --worktree` / `--all-safe` 적용에도 같은
+두 확인 옵션과 완료 task가 필요하다. 미추적·ignored 자료는 보존하며 CLI에는 백업·해시
+검증 기능이 없다. 백업 후에도 삭제 거부는 우회하지 않는다. 최근 활동 시간 보호는 명시된
+완료 검토 확인에 한해 대체되고, 사용 중이거나 불명확하면 보류한다. `lsof`는 이후 새
+프로세스나 파일이 생기지 않는다는 보장은 아니다.
+
+**통합 전 주의:** `task finish --reviewed-cleanup` parser와 `awo capacity`는 별도 브랜치
+커밋 `161e601`에서 확인했으며 현재 cleanup 브랜치에는 없다. 두 구현을 통합하고 도움말을
+확인하기 전에는 해당 명령을 실행 가능한 것으로 가정하지 않는다. 자세한 용량과 복구 절차는
+[request entry](request-entry.md#temporary-orchestration-capacity)를 따른다.
 기본 작업판은 상세 정리 검사를 하지 않으며 `board --cleanup`은 프로젝트당 한 번 검사한다.
 
 ```bash

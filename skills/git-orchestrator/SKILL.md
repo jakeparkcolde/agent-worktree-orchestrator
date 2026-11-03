@@ -86,29 +86,25 @@ Only create stacked/child work when the new task genuinely requires an unmerged 
 9. inspect likely file overlap
 10. preview cleanup if at limit; apply only with explicit authorized selection
 
-## Temporary capacity for approved orchestration
+## Studio capacity and completed work
 
-Follow [the capacity procedure](../../docs/request-entry.md#temporary-orchestration-capacity).
-Choosing orchestration alone does not authorize raising `max_worktrees`: the user
-must authorize temporary extra worktrees for this goal. Inspect reuse and cleanup
-first; read-only independent review requires no extra worktree. Before any change,
-record the goal and authorization, config path/project key, original and temporary
-limits, reason/minimal extra count, restoration checkpoint and responsible
-Run/coordinator in that Run. Coordinate with any Run already using temporary capacity.
+Jake authorizes temporary capacity for actual independent parallel Studio tasks
+and local `main` integration followed by safe cleanup after testing and independent
+review. No repeat approval is needed for these actions within the authorized task;
+push, deployment, operations and stricter project/risk rules remain separate.
+Follow [the capacity procedure](../../docs/request-entry.md#temporary-orchestration-capacity),
+including its implementation-availability notice. Inspect reuse and overlap,
+record owner, goal, limits and checkpoint in the Run, and use the smallest needed
+Run-scoped capacity overlay and official AWO creation flow. Do not edit the
+registry to bypass capacity or overwrite another Run. Release or reconcile at
+the checkpoint, including failure or cancellation, preserving excess worktrees.
 
-Temporarily change only the authorized project's limit by the minimum necessary,
-verify it, then use official AWO request/start/task start. Never bypass the limit
-with direct Git/Orca creation, permanently raise it or automatically change global
-settings. The responsible coordinator restores and verifies the original limit at
-the recorded checkpoint, including cancellation/dispatch failure; interruptions
-require a durable pending-restoration handoff. Do not overwrite another Run's change.
-
-At close-out preview official cleanup and apply only to explicitly selected,
-authorized safe targets. Completion is neither deletion nor merge permission.
-Preserve unmerged/unique/dirty/artifact-bearing/in-use or otherwise protected
-worktrees and record deferred paths/reasons, restoration result and remaining
-count in the Run. Restoration does not depend on deletion: preserve excess
-worktrees and block new creation while over the restored limit.
+Review and integrate verified work into local `main`, then preview and use official
+cleanup only after its independent review, identity, validation, session, process
+and data-preservation checks. A caller assertion is not automatic review proof.
+Preserve unmerged, unique, dirty, artifact-bearing, in-use or uncertain work and
+record deferred paths and reasons; never force a refusal. Completion does not
+grant remote push or deployment authority.
 
 ## Coordinator and independent worker handoff
 
@@ -159,8 +155,9 @@ git rev-list --left-right --count <base>...HEAD
 
 If base moved significantly, synchronize and re-run validation.
 
-Prefer rebase for a private feature branch when history rewrite is safe.
-If force-pushing after rebase, use `--force-with-lease`, never `--force`.
+Prefer a non-destructive update appropriate to the project; preserve commit
+ancestry when local-main containment is required. Push is a separate authorization
+and is not part of this workflow. Never force-push.
 
 ## Validation
 
@@ -206,11 +203,14 @@ HIGH requires human approval.
 
 ## Cleanup
 
-Follow `docs/safety-model.md`: primary/recent/dirty/unknown worktrees remain
-protected. Require HEAD containment, zero unique patches and zero final tree
-diff; preserve artifacts, runtime, ignored/untracked and hidden tracked state.
-Preview by default. Application needs `--worktree PATH` or explicit `--all-safe`.
-Keep branches. Reaching the worktree limit does not authorize deletion.
+Follow `docs/safety-model.md`: preserve primary, active, dirty and unknown
+worktrees. Require local `main` HEAD containment, zero unique patches and zero
+final tree diff; preserve artifacts, runtime, ignored/untracked and hidden tracked
+state. Preview by default. Application needs `--worktree PATH` or `--all-safe`,
+`--reviewed-cleanup`, `--processes-checked`, current executed validation and a
+completed task. The caller must independently confirm review and process checks;
+the CLI does not prove future inactivity. A reviewed completed task may replace
+the age gate, but no other protection. Keep branches and do not force deletion.
 
 Never auto-use:
 
