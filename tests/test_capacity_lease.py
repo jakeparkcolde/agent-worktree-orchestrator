@@ -571,6 +571,89 @@ class CapacityTests(unittest.TestCase):
             self.command('recover', 'sample', *flags)
         self.assertEqual(cap.read(self.repo)['status'], 'released')
 
+    def test_no_identity_recover_reuses_evidence_across_interruptions_and_completion(self):
+        self.grant()
+        state = cap.read(self.repo)
+        state['expires'] = '2000-01-01T00:00:00+00:00'
+        cap.save(self.repo, state)
+        flags = ['--manual-evidence', 'Reviewed old Run, process state, and worktree inventory in detail.',
+                 '--confirm-stopped', '--confirm-absent', '--confirm-workers']
+        new = {**self.caller, 'run': 'run_new', 'coordinator': 'term_new'}
+        with patch.object(cap, 'owner', return_value=new), patch.object(cap, 'worker_evidence', return_value=[]):
+            for _ in range(3):
+                with patch.object(cap, 'record_decision', side_effect=RuntimeError('release crash')):
+                    with self.assertRaisesRegex(RuntimeError, 'release crash'):
+                        self.command('recover', 'sample', *flags)
+            self.assertEqual(len(cap.read(self.repo)['manual_recoveries']), 1)
+            self.command('recover', 'sample', *flags)
+            self.command('recover', 'sample', *flags)
+            changed = list(flags)
+            changed[1] = 'Different facts which have not been used for this completed recovery.'
+            with self.assertRaisesRegex(RuntimeError, 'evidence does not match'):
+                self.command('recover', 'sample', *changed)
+        state = cap.read(self.repo)
+        self.assertEqual(state['status'], 'released')
+        self.assertEqual(len(state['manual_recoveries']), 1)
+        self.assertEqual(sum(e['action'] == 'recover' for e in state['audit']), 1)
+
+    def test_no_identity_recover_supports_previous_duplicate_evidence(self):
+        self.grant()
+        state = cap.read(self.repo)
+        state['expires'] = '2000-01-01T00:00:00+00:00'
+        cap.save(self.repo, state)
+        flags = ['--manual-evidence', 'Reviewed old Run, process state, and worktree inventory in detail.',
+                 '--confirm-stopped', '--confirm-absent', '--confirm-workers']
+        new = {**self.caller, 'run': 'run_new', 'coordinator': 'term_new'}
+        with patch.object(cap, 'owner', return_value=new), patch.object(cap, 'worker_evidence', return_value=[]):
+            with patch.object(cap, 'record_decision', side_effect=RuntimeError('release crash')):
+                with self.assertRaisesRegex(RuntimeError, 'release crash'):
+                    self.command('recover', 'sample', *flags)
+            state = cap.read(self.repo)
+            duplicate = dict(state['manual_recoveries'][0], checked_at='2001-01-01T00:00:00+00:00')
+            state['manual_recoveries'].append(duplicate)
+            cap.save(self.repo, state)
+            self.command('recover', 'sample', *flags)
+            self.command('recover', 'sample', *flags)
+        self.assertEqual(cap.read(self.repo)['status'], 'released')
+
+    def test_no_identity_recover_refuses_changed_worktrees_on_retry(self):
+        self.grant()
+        state = cap.read(self.repo)
+        state['expires'] = '2000-01-01T00:00:00+00:00'
+        cap.save(self.repo, state)
+        flags = ['--manual-evidence', 'Reviewed old Run, process state, and worktree inventory in detail.',
+                 '--confirm-stopped', '--confirm-absent', '--confirm-workers']
+        new = {**self.caller, 'run': 'run_new', 'coordinator': 'term_new'}
+        with patch.object(cap, 'owner', return_value=new), patch.object(cap, 'worker_evidence', return_value=[]):
+            with patch.object(cap, 'record_decision', side_effect=RuntimeError('release crash')):
+                with self.assertRaisesRegex(RuntimeError, 'release crash'):
+                    self.command('recover', 'sample', *flags)
+            self.git('worktree', 'add', '-b', 'another', str(self.root / 'another'), 'main')
+            with self.assertRaisesRegex(RuntimeError, 'worktrees changed'):
+                self.command('recover', 'sample', *flags)
+        self.assertEqual(cap.read(self.repo)['status'], 'active')
+
+    def test_no_identity_recover_retries_failed_release_audit(self):
+        self.grant()
+        state = cap.read(self.repo)
+        state['expires'] = '2000-01-01T00:00:00+00:00'
+        cap.save(self.repo, state)
+        flags = ['--manual-evidence', 'Reviewed old Run, process state, and worktree inventory in detail.',
+                 '--confirm-stopped', '--confirm-absent', '--confirm-workers']
+        new = {**self.caller, 'run': 'run_new', 'coordinator': 'term_new'}
+        def flaky(event):
+            if event['action'] == 'recover':
+                raise RuntimeError('audit unavailable')
+        with patch.object(cap, 'owner', return_value=new), patch.object(cap, 'worker_evidence', return_value=[]):
+            with patch.object(cap, 'emit', side_effect=flaky):
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, 'audit delivery is pending'):
+                        self.command('recover', 'sample', *flags)
+            self.command('recover', 'sample', *flags)
+        events = [e for e in cap.read(self.repo)['audit'] if e['action'] == 'recover']
+        self.assertEqual(len(events), 1)
+        self.assertTrue(events[0]['delivered'])
+
 
 if __name__ == '__main__':
     unittest.main()

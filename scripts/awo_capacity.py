@@ -333,6 +333,20 @@ def manual_evidence(repo, state, caller, args):
             except (OSError, ValueError, TypeError, KeyError):
                 raise RuntimeError('no pending or matching previously verified recovery identity')
             return prior
+        staged = [e for e in state.get('manual_recoveries', [])
+                  if e.get('dispatch_sha256') is None and e.get('reservation') is None
+                  and e.get('by') == caller]
+        if state.get('status') == 'released':
+            recorded = state.get('recovery', {}).get('absence')
+            prior = next((e for e in staged if e == recorded), None)
+            if not prior:
+                raise RuntimeError('no matching previously verified recovery')
+        elif staged:
+            prior = next((e for e in staged if e.get('text') == args.manual_evidence.strip()), None)
+            if not prior:
+                raise RuntimeError('staged recovery evidence does not match')
+        if prior and prior.get('text') != args.manual_evidence.strip():
+            raise RuntimeError('staged recovery evidence does not match')
     evidence = prior or {'kind': 'operator_attested', 'by': caller, 'text': args.manual_evidence.strip(),
                 'confirm_stopped': True, 'confirm_absent': True, 'confirm_workers': True,
                 'worker_check': worker_check, 'worktrees': rows, 'dispatch_sha256': digest,
