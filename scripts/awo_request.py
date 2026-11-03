@@ -215,7 +215,10 @@ def execute(args, key, project, path, rows, file):
             raise RuntimeError('base preparation failed: ' + prepared.stderr.strip())
         path, rows, file = inspect(project)
         tasks = load_tasks(file)
-        decision = decide(args, project, rows, tasks)
+        from awo_capacity import active_limit
+        effective = dict(project)
+        effective['max_worktrees'] = str(active_limit(key, rows[0]['worktree'], int(project['max_worktrees']), len(rows)))
+        decision = decide(args, effective, rows, tasks)
         if decision['action'] == 'create':
             before = {r['worktree'] for r in rows}
             launch_args = argparse.Namespace(project=key, task=decision['task'], agent=args.agent,
@@ -285,7 +288,10 @@ def main():
     project = projects[key]
     path, rows, file = inspect(project)
     tasks = load_tasks(file)
-    decision = decide(args, project, rows, tasks)
+    from awo_capacity import active_limit
+    effective = dict(project)
+    effective['max_worktrees'] = str(active_limit(key, rows[0]['worktree'], int(project['max_worktrees']), len(rows)))
+    decision = decide(args, effective, rows, tasks)
     if args.apply and decision['action'] in ('create', 'reuse'):
         decision = execute(args, key, project, path, rows, file)
         path, rows, file = inspect(project)

@@ -595,6 +595,7 @@ def main():
             p.add_argument('--input-checked', action='store_true')
             p.add_argument('--processes-checked', action='store_true')
             p.add_argument('--cleanup', action='store_true', help='안전 검사 및 기존 explicit cleanup 명령 안내')
+            p.add_argument('--reviewed-cleanup', action='store_true', help='호출자가 독립 검토 완료를 확인했음')
             p.add_argument('--next')
         if name in ('import', 'bind'):
             p.add_argument('--worktree', required=True)
