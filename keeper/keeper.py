@@ -7,12 +7,14 @@ import datetime as dt
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unicodedata
+from xml.parsers.expat import ExpatError
 from pathlib import Path
 
 HOME = Path.home()
@@ -22,7 +24,12 @@ BOARD = HOME / 'orca/projects/Studio_base/dashboard/status/worktrees.md'
 MOVED = HOME / '.local/share/studio-setup/moved.log'
 LAUNCH = HOME / 'Library/LaunchAgents'
 AUTO_AFTER = dt.date(2026, 11, 20)
-SECRET = re.compile(r'(^\.env|^\.(netrc|npmrc|pypirc)$|^id_(rsa|dsa|ecdsa|ed25519)(\.|$)|(^|[._-])(secret|password|passwd|credential|token|private[_-]?key)([._-]|$)|\.(pem|p12|pfx|key)$)', re.I)
+MOVED_LINE = re.compile(r'^\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}:\d{2})?\s+MOVED\s+(\S+)')
+SOURCE_EXTS = {'.py','.ts','.tsx','.js','.jsx','.mjs','.cjs','.sh','.zsh','.sql','.md','.markdoc','.html','.css','.scss','.go','.rs','.java','.kt','.swift','.rb','.php','.c','.cc','.cpp','.h','.hpp'}
+DATA_EXTS = {'','.json','.yaml','.yml','.toml','.ini','.conf','.txt','.cfg','.xml'}
+SECRET_WORDS = re.compile(r'secret|credential|password|passwd|token|private[_-]?key',re.I)
+KEY_EXTS = {'.pem','.p12','.pfx','.key','.keystore','.jks'}
+DEFAULT_MAIN_CHECKOUTS = (HOME/'agents', HOME/'system-ops', HOME/'security-ops')
 MAX_FILE = 50_000_000
 GB = 1_000_000_000
 
@@ -95,6 +102,11 @@ def classify(path, shared, context):
         if Path(reverse).resolve() != (path/'.git').resolve(): raise ValueError('reverse pointer mismatch')
         if Path(gout(path,'rev-parse','--show-toplevel')).resolve() != path.resolve(): raise ValueError('git root mismatch')
         item['head']=gout(path,'rev-parse','HEAD')
+        common=Path(gout(path,'rev-parse','--path-format=absolute','--git-common-dir')).resolve()
+        primary=common.parent if common.name=='.git' else None
+        moved=context.get('moved_primary_paths',set())
+        item['mini_review_required']=not primary or str(primary) not in moved
+        if item['mini_review_required']: item['reasons'].append('맥미니 확인 필요')
         item['branch']=gout(path,'symbolic-ref','--quiet','--short','HEAD') if git(path,'symbolic-ref','--quiet','--short','HEAD')[0]==0 else None
         status=git(path,'status','--porcelain=v1','-z','--untracked-files=all',timeout=120)
         if status[0]: raise ValueError('status failed: '+status[2])
@@ -115,10 +127,11 @@ def classify(path, shared, context):
         item['ignored_present']=bool(ignored[1])
         # Filenames only. Ignored directories are conservatively preserved regardless of contents.
         names=[os.fsdecode(x[3:]) for x in entries if len(x)>3]+[os.fsdecode(x) for x in ignored[1].split(b'\0') if x]
-        tracked=git(path,'ls-files','-z',timeout=120)
-        if tracked[0]: raise ValueError('tracked files scan failed')
-        names += [os.fsdecode(x) for x in tracked[1].split(b'\0') if x]
-        item['secret_names']=[nfc(x) for x in names if any(SECRET.search(c) for c in Path(x).parts)][:50]
+        # Only changed/untracked/ignored and branch-only additions can be at risk.
+        unique=git(path,'diff','--name-only','--diff-filter=ACMR','-z','refs/heads/main...HEAD',timeout=120)
+        if unique[0]: raise ValueError('branch-only files scan failed: '+unique[2])
+        names += [os.fsdecode(x) for x in unique[1].split(b'\0') if x]
+        item['secret_names']=[nfc(x) for x in names if is_secret(x)][:50]
         merged=git(path,'merge-base','--is-ancestor','HEAD','refs/heads/main')[0]
         if merged not in (0,1): raise ValueError('local main/merge check unavailable')
         item['merged']=merged==0
@@ -128,7 +141,7 @@ def classify(path, shared, context):
         sz=run(['du','-skx',path],timeout=180)
         if sz[0]: raise ValueError('size check failed: '+sz[2])
         item['bytes']=int(sz[1].split()[0])*1024
-        item['plist_refs']=[p for p,b in context['plists'] if nfc(path) in nfc(b.decode('utf-8','replace'))]
+        item['plist_refs']=[p for p,b in context['plists'] if any(nfc(path) in nfc(v) for v in plist_strings(b)[0])]
         item['users']=[v for v in context['users'] if nfc(v)==nfc(path) or nfc(v).startswith(nfc(path)+'/')]
         # Running processes can have files open with a cwd elsewhere; check on closure separately.
         item['review_pass_age_hours']=review_age(path)
@@ -175,6 +188,17 @@ def review_drafts(path):
     except OSError: pass
     return found
 
+def plist_strings(data):
+    def values(value):
+        if isinstance(value,str): yield value
+        elif isinstance(value,dict):
+            for key,val in value.items():
+                yield from values(key); yield from values(val)
+        elif isinstance(value,(list,tuple)):
+            for val in value: yield from values(val)
+    try: return list(values(plistlib.loads(data))),True
+    except (ValueError,plistlib.InvalidFileException,OverflowError,TypeError,ExpatError): return [data.decode('utf-8','replace')],False
+
 def context():
     users=[]; plists=[]; complete=True
     code,out,_=run(['lsof','-n','-P','-a','-d','cwd','-F','n'],timeout=60)
@@ -190,20 +214,23 @@ def context():
         except (ValueError,TypeError): complete=False
     try:
         for p in LAUNCH.glob('*.plist'):
-            try: plists.append((str(p),p.read_bytes()))
-            except OSError: complete=False
+            try:
+                data=p.read_bytes(); _,valid=plist_strings(data); plists.append((str(p),data))
+                if not valid: complete=False
+            except (OSError,ValueError,plistlib.InvalidFileException,OverflowError): complete=False
     except OSError: complete=False
     return dict(users=users,plists=plists,complete=complete)
 
-def check(root,ctx=None):
+def check(root,ctx=None,main_paths=None):
     paths=inventory(root); metas=collections.Counter(str(metadata(p)) for p in paths if not p.is_symlink() and metadata(p))
-    shared={m for m,c in metas.items() if c>1}; ctx=ctx or context()
+    shared={m for m,c in metas.items() if c>1}; ctx=dict(ctx or context())
+    moved=moved_roots(); ctx['moved_primary_paths']={str(p.resolve()) for p in moved}
     items=[classify(p,shared,ctx) for p in paths]
     path_counts=collections.Counter(nfc(str(p)) for p in paths)
     for item in items:
         if path_counts[nfc(item['path'])]>1:
             item['classification']='D'; item['kind']='unicode-collision'; item['reasons'].append('NFC path collision')
-    primaries=moved_roots()
+    primaries=moved + (primary_roots(STATE/'config.json') if main_paths is None else main_paths)
     for path in paths:
         if path.is_symlink() or not metadata(path): continue
         code,out,_=git(path,'worktree','list','--porcelain','-z')
@@ -286,7 +313,7 @@ def write_report(report,state_dir,board,notify=False):
 def safe_close(item, root):
     # Fresh global inventory catches duplicates and state transitions, then lsof +D checks open files.
     fresh=check(root); candidate=next((i for i in fresh['items'] if i['path']==item['path']),None)
-    if not candidate or candidate['classification']!='A' or not re.fullmatch(r't[0-9a-z]+',candidate.get('owner') or '') or candidate.get('ignored_present') or not fresh['context_complete']:
+    if not candidate or candidate['classification']!='A' or not re.fullmatch(r't[0-9a-z]+',candidate.get('owner') or '') or candidate.get('ignored_present') or candidate.get('mini_review_required') or not fresh['context_complete']:
         return False,'safety recheck failed or ignored data exists'
     p=Path(item['path']); code,out,err=run(['lsof','+D',p],timeout=90)
     if code==0 or out: return False,'open files found'
@@ -326,7 +353,54 @@ def new(repo,task,owner,until,root):
     except Exception as e: raise RuntimeError(f'worktree created at {target}, owner write failed; preserve and adopt manually: {e}') from e
     return target
 
-def is_secret(path): return any(SECRET.search(part) for part in Path(path).parts)
+def is_secret(path):
+    name=Path(path).name.lower()
+    if name.startswith('.env'):
+        return not re.search(r'(?:^|[._-])(example|sample|template)(?:$|[._-])',name)
+    if name in ('.netrc','.npmrc','.pypirc','.htpasswd') or re.match(r'^id_(rsa|dsa|ecdsa|ed25519)(?:\.|$)',name): return True
+    suffix=Path(name).suffix
+    if suffix in KEY_EXTS: return True
+    return suffix not in SOURCE_EXTS and suffix in DATA_EXTS and bool(SECRET_WORDS.search(name))
+
+def configured_roots(config):
+    if not config.exists(): return []
+    try: obj=json.loads(config.read_text())
+    except (OSError,ValueError) as e: raise ValueError('invalid keeper config: '+str(e)) from e
+    if not isinstance(obj,dict): raise ValueError('keeper config must be an object')
+    paths=[]
+    for field in ('extra_repos','main_checkouts'):
+        entries=obj.get(field,[])
+        if not isinstance(entries,list) or not all(isinstance(x,str) and x for x in entries):
+            raise ValueError(field+' must be a list of paths')
+        for entry in entries:
+            path=Path(entry).expanduser()
+            if not path.is_absolute(): raise ValueError('main checkout paths must be absolute')
+            paths.append(path)
+    return list(dict.fromkeys(paths))
+
+def primary_roots(config):
+    # Match AWO's documented minimal projects.yaml path format.
+    candidates=list(DEFAULT_MAIN_CHECKOUTS)
+    candidates.extend(HOME.glob('*-studio'))
+    projects=HOME/'orca/projects'
+    if projects.is_dir(): candidates.extend(projects.iterdir())
+    registry=Path(os.environ.get('AWO_PROJECTS_FILE',str(HOME/'agent-worktree-orchestrator/projects.yaml')))
+    try:
+        for line in registry.read_text().splitlines():
+            match=re.match(r'^    path:\s*(.*?)\s*$',line)
+            if match:
+                value=re.sub(r'\s+#.*$','',match.group(1)).strip().strip('"').strip("'")
+                path=Path(value).expanduser()
+                if path.is_absolute(): candidates.append(path)
+    except OSError: pass
+    found=[]
+    for p in dict.fromkeys(candidates):
+        if p.is_symlink() or not p.is_dir(): continue
+        code,out,_=git(p,'rev-parse','--show-toplevel')
+        if code==0 and Path(os.fsdecode(out).strip()).resolve()==p.resolve(): found.append(p)
+    # Explicit entries are not silently discarded: snapshot reports missing/invalid paths.
+    found.extend(configured_roots(config))
+    return list(dict.fromkeys(found))
 
 def snapshot(path,when=None):
     path=Path(path)
@@ -379,13 +453,14 @@ def snapshot(path,when=None):
             info,raw=row.split(b'\t',1); mode,oid,stage=info.split()
             if stage!=b'0': raise RuntimeError('unmerged index; snapshot skipped')
             records.append((os.fsdecode(raw),oid.decode(),mode))
-        code,sizes,err=git(path,'cat-file','--batch-check=%(objectname) %(objectsize)',env=env,data=('\n'.join(r[1] for r in records)+'\n').encode(),timeout=120)
-        if code: raise RuntimeError('staged object size check failed: '+err)
         size_map={}
-        for line in sizes.splitlines():
-            bits=line.split()
-            if len(bits)!=2 or not bits[1].isdigit(): raise RuntimeError('staged object unavailable')
-            size_map[bits[0].decode()]=int(bits[1])
+        if records:
+            code,sizes,err=git(path,'cat-file','--batch-check=%(objectname) %(objectsize)',env=env,data=('\n'.join(r[1] for r in records)+'\n').encode(),timeout=120)
+            if code: raise RuntimeError('staged object size check failed: '+err)
+            for line in sizes.splitlines():
+                bits=line.split()
+                if len(bits)!=2 or not bits[1].isdigit(): raise RuntimeError('staged object unavailable')
+                size_map[bits[0].decode()]=int(bits[1])
         remove=[]; submodules=set()
         for name,oid,mode in records:
             reason='secret name' if is_secret(name) else 'unicode collision' if name in collisions else 'over 50 MB' if size_map.get(oid,MAX_FILE+1)>MAX_FILE else None
@@ -429,7 +504,7 @@ def moved_roots():
     roots=[]
     try:
         for line in MOVED.read_text().splitlines():
-            match=re.search(r'\bMOVED\s+(\S+)',line)
+            match=MOVED_LINE.match(line)
             if match:
                 p=HOME/match.group(1)
                 if p.is_dir() and git(p,'rev-parse','--show-toplevel')[0]==0 and Path(gout(p,'rev-parse','--show-toplevel')).resolve()==p.resolve(): roots.append(p)
@@ -447,7 +522,7 @@ def main(argv=None):
         if a.cmd=='new': print(new(a.repo,a.task,a.owner,a.until,a.root)); return 0
         if a.cmd=='adopt': print(adopt(a.path,a.owner,a.task,a.until)); return 0
         if a.cmd=='check':
-            report=check(a.root)
+            report=check(a.root,main_paths=primary_roots(a.state_dir/'config.json'))
             if a.close:
                 config=a.state_dir/'config.json'
                 try: cfg=json.loads(config.read_text())
@@ -462,7 +537,7 @@ def main(argv=None):
                             ok,why=safe_close(item,a.root); report['closed'].append({'path':item['path'],'closed':ok,'reason':why})
             if not a.dry_run: write_report(report,a.state_dir,a.board,a.notify)
             print(json.dumps(report,ensure_ascii=False,indent=2)); return 0 if report['context_complete'] else 2
-        paths=[Path(x) for x in a.paths] if a.paths else inventory(a.root)+moved_roots()
+        paths=[Path(x) for x in a.paths] if a.paths else inventory(a.root)+moved_roots()+primary_roots(a.state_dir/'config.json')
         if not a.paths:
             for candidate in list(paths):
                 if candidate.is_symlink(): continue

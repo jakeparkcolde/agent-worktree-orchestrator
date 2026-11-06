@@ -15,7 +15,7 @@ try: lines=moved.read_text().splitlines()
 except OSError:
     print('keeper: moved.log unavailable on Mac mini; commit refused',file=sys.stderr); sys.exit(1)
 for line in lines:
-    match=re.search(r'\bMOVED\s+(\S+)',line)
+    match=re.match(r'^\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}:\d{2})?\s+MOVED\s+(\S+)',line)
     if match and (pathlib.Path.home()/match.group(1)).resolve()==root:
         print('keeper: this repository is Studio-primary; commit on the Studio',file=sys.stderr); sys.exit(1)
 sys.exit(0)

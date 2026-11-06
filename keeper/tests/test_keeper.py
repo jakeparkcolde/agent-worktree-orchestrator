@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import plistlib
 from pathlib import Path
 import subprocess
 import tempfile
@@ -29,7 +30,9 @@ class KeeperTests(unittest.TestCase):
         cmd('git','init','-q','-b','main',str(self.repo)); git(self.repo,'config','user.name','Test'); git(self.repo,'config','user.email','test@example.invalid')
         (self.repo/'base.txt').write_text('base'); git(self.repo,'add','base.txt'); git(self.repo,'commit','-qm','base')
         self.ctx={'users':[],'plists':[],'complete':True}
-        patcher=mock.patch.object(k,'moved_roots',return_value=[]); patcher.start(); self.addCleanup(patcher.stop)
+        patcher=mock.patch.object(k,'moved_roots',return_value=[self.repo]); patcher.start(); self.addCleanup(patcher.stop)
+        defaults=mock.patch.object(k,'DEFAULT_MAIN_CHECKOUTS',()); defaults.start(); self.addCleanup(defaults.stop)
+        fake_home=mock.patch.object(k,'HOME',self.base); fake_home.start(); self.addCleanup(fake_home.stop)
     def tearDown(self): self.tmp.cleanup()
     def tree(self,name):
         p=self.root/'repo'/name; git(self.repo,'worktree','add','-qb','test/'+name,str(p),'main'); return p
@@ -115,6 +118,67 @@ class KeeperTests(unittest.TestCase):
         (state/'state.json').write_text(json.dumps(saved))
         k.write_report(k.check(self.root,self.ctx),state,board,False)
         self.assertIn('변화 없음 8',board.read_text())
+    def test_classify_only_changed_or_branch_only_secrets(self):
+        (self.repo/'.env').write_text('already in main'); git(self.repo,'add','-f','.env'); git(self.repo,'commit','-qm','main secret')
+        p=self.tree('secret-class'); item=k.check(self.root,self.ctx)['items'][0]
+        self.assertEqual(item['classification'],'A'); self.assertEqual(item['secret_names'],[])
+        (p/'.env.local').write_text('branch secret'); git(p,'add','-f','.env.local'); git(p,'commit','-qm','branch secret')
+        item=k.check(self.root,self.ctx)['items'][0]
+        self.assertEqual(item['classification'],'D'); self.assertIn('.env.local',item['secret_names'])
+        self.assertNotIn('.env',item['secret_names'])
+    def test_snapshot_source_and_secret_filenames(self):
+        p=self.tree('source-names')
+        contents={'src/auth/reset-password/token.ts':'code', 'src/secret/settings.py':'source', '.env.example':'example', '.env.local.example':'example', 'service-secret.json':'secret', '.env':'secret', '.env.local':'secret', 'private.key':'secret'}
+        for name,value in contents.items():
+            f=p/name; f.parent.mkdir(parents=True,exist_ok=True); f.write_text(value)
+        git(p,'add','-f','--all'); result=k.snapshot(p); ref=result['ref']
+        for name in ('src/auth/reset-password/token.ts','src/secret/settings.py','.env.example','.env.local.example'):
+            self.assertEqual(git(p,'show',ref+':'+name).decode(),contents[name])
+            self.assertEqual(git(p,'show',ref+'^:'+name).decode(),contents[name])
+        tree=git(p,'ls-tree','-r','--name-only',ref+'^').decode().splitlines()
+        for name in ('service-secret.json','.env','.env.local','private.key'): self.assertNotIn(name,tree)
+    def test_snapshot_empty_index(self):
+        p=self.tree('empty-index'); git(p,'rm','--cached','-r','.'); index=Path(k.gout(p,'rev-parse','--absolute-git-dir'))/'index'
+        before=hashlib.sha256(index.read_bytes()).hexdigest(); result=k.snapshot(p)
+        self.assertEqual(before,hashlib.sha256(index.read_bytes()).hexdigest())
+        self.assertEqual(git(p,'ls-tree','-r','--name-only',result['ref']+'^'),b'')
+    def test_binary_launchagent_and_malformed_fail_closed(self):
+        p=self.tree('plist-한글'); launch=self.base/'launch'; launch.mkdir()
+        (launch/'binary.plist').write_bytes(plistlib.dumps({'ProgramArguments':['python',str(p/'app.py')]},fmt=plistlib.FMT_BINARY))
+        def fake(args,*a,**kw):
+            if args[0]=='lsof': return 0,b'', ''
+            if args[0]=='hc': return 0,b'{"terminals":[]}', ''
+            raise AssertionError(args)
+        with mock.patch.object(k,'LAUNCH',launch), mock.patch.object(k,'run',side_effect=fake): ctx=k.context()
+        self.assertTrue(ctx['complete']); self.assertEqual(k.classify(p,set(),ctx)['classification'],'D')
+        (launch/'bad.plist').write_bytes(b'<plist><bad>'+os.fsencode(str(p))+b'</plist>')
+        with mock.patch.object(k,'LAUNCH',launch), mock.patch.object(k,'run',side_effect=fake): ctx=k.context()
+        self.assertFalse(ctx['complete']); self.assertEqual(k.classify(p,set(),ctx)['classification'],'D')
+        self.assertTrue(any('bad.plist' in path for path in k.classify(p,set(),ctx)['plist_refs']))
+    def test_configured_main_paths_and_moved_line(self):
+        config=self.base/'config.json'; config.write_text(json.dumps({'extra_repos':[str(self.repo)]}))
+        self.assertEqual(k.configured_roots(config),[self.repo])
+        invalid=self.base/'invalid.json'; invalid.write_text('[]')
+        with self.assertRaises(ValueError): k.configured_roots(invalid)
+        with mock.patch.object(k,'snapshot',return_value={'ref':'scratch'} ) as snap, mock.patch('sys.stdout'):
+            code=k.main(['snapshot','--root',str(self.root),'--state-dir',str(self.base)])
+        self.assertEqual(code,0); snap.assert_called_once_with(self.repo)
+        self.assertIsNone(k.MOVED_LINE.match('2026-11-06 11:27:32 NOTE copied MOVED lines'))
+        self.assertEqual(k.MOVED_LINE.match('2026-11-06 11:27:32 MOVED repo mini=x').group(1),'repo')
+        self.assertEqual(k.MOVED_LINE.match('2026-11-06 MOVED repo studio=x').group(1),'repo')
+    def test_primary_roots_discovery_and_unmoved_close_gate(self):
+        projects=self.base/'orca/projects'; projects.mkdir(parents=True)
+        places=[projects/'Studio_base',self.base/'demo-studio',self.base/'agents',self.base/'system-ops',self.base/'security-ops',self.base/'registry-repo']
+        for p in places: p.mkdir(); cmd('git','init','-q','-b','main',str(p))
+        registry=self.base/'projects.yaml'; registry.write_text('projects:\n  example:\n    path: "'+str(places[-1])+'"\n')
+        with mock.patch.object(k,'DEFAULT_MAIN_CHECKOUTS',tuple(places[2:5])), mock.patch.dict(os.environ,{'AWO_PROJECTS_FILE':str(registry)}):
+            roots=k.primary_roots(self.base/'missing-config.json')
+        self.assertEqual(set(roots),set(places))
+        p=self.tree('not-moved'); k.adopt(p,'t87','test','2026-11-13')
+        with mock.patch.object(k,'moved_roots',return_value=[]): report=k.check(self.root,self.ctx,main_paths=[])
+        item=report['items'][0]; self.assertTrue(item['mini_review_required']); self.assertIn('맥미니 확인 필요',item['reasons'])
+        with mock.patch.object(k,'check',return_value=report): ok,_=k.safe_close(item,self.root)
+        self.assertFalse(ok); self.assertTrue(p.exists())
     def test_snapshot_explicit_shared_metadata_rejected(self):
         original=self.tree('original'); other=self.root/'repo'/'copy'; other.mkdir()
         (other/'.git').write_text((original/'.git').read_text())

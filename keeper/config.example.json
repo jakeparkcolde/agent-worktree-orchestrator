@@ -1,4 +1,5 @@
 {
   "auto_close": false,
-  "auto_close_after": "2026-11-20"
+  "auto_close_after": "2026-11-20",
+  "extra_repos": []
 }
