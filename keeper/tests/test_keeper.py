@@ -163,6 +163,36 @@ class KeeperTests(unittest.TestCase):
         (p/'work.txt').write_text('preserve')
         with self.assertRaises(RuntimeError): k.snapshot(p)
         self.assertEqual((p/'work.txt').read_text(),'preserve')
+    def test_snapshot_corrupt_refs_do_not_write_objects_or_refs(self):
+        def inventory(gitdir):
+            result={}
+            for root in ('objects','refs'):
+                base=gitdir/root
+                for folder,dirs,files in os.walk(base,followlinks=False):
+                    for name in dirs+files:
+                        f=Path(folder)/name; key=str(f.relative_to(gitdir))
+                        if f.is_symlink(): result[key]=('link',os.readlink(f))
+                        elif f.is_file(): result[key]=('file',hashlib.sha256(f.read_bytes()).hexdigest())
+                        else: result[key]=('directory',)
+            return result
+        for kind in ('dangling-symlink','directory-file-conflict','directory-ref','noncommit-blob','broken-packed-ref'):
+            with self.subTest(kind=kind):
+                p=self.base/('corrupt-'+kind); p.mkdir(); cmd('git','init','-q','-b','main',str(p))
+                (p/'staged.txt').write_text('staged'); git(p,'add','staged.txt')
+                heads=p/'.git/refs/heads'; heads.mkdir(parents=True,exist_ok=True)
+                if kind=='dangling-symlink': (heads/'main').symlink_to('missing-ref')
+                elif kind=='directory-file-conflict':
+                    (p/'.git/HEAD').write_text('ref: refs/heads/topic/branch\n'); (heads/'topic').write_text('blocked')
+                elif kind=='directory-ref': (heads/'main').mkdir()
+                elif kind=='broken-packed-ref': (p/'.git/packed-refs').write_text('# pack-refs with: peeled fully-peeled sorted\n'+'f'*40+' refs/heads/main\n')
+                else:
+                    blob=cmd('git','-C',str(p),'hash-object','-w','staged.txt')
+                    (heads/'main').write_bytes(blob)
+                before=inventory(p/'.git'); index=(p/'.git/index').read_bytes()
+                packed=(p/'.git/packed-refs').read_bytes() if (p/'.git/packed-refs').exists() else None
+                with self.assertRaises(RuntimeError): k.snapshot(p)
+                self.assertEqual(before,inventory(p/'.git')); self.assertEqual(index,(p/'.git/index').read_bytes())
+                self.assertEqual(packed,(p/'.git/packed-refs').read_bytes() if (p/'.git/packed-refs').exists() else None)
     def test_snapshot_empty_index(self):
         p=self.tree('empty-index'); git(p,'rm','--cached','-r','.'); index=Path(k.gout(p,'rev-parse','--absolute-git-dir'))/'index'
         before=hashlib.sha256(index.read_bytes()).hexdigest(); result=k.snapshot(p)
