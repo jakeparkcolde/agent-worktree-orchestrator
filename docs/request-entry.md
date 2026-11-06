@@ -1,9 +1,9 @@
 # 자연어 작업 진입
 
-> **Studio / Herdr:** This document describes the existing Orca-backed AWO
-> request and dispatch flows. Studio work uses the Herdr workflow in
-> [AGENTS.md](../AGENTS.md); `awo request` / `awo start` do not launch Herdr
-> workers. Use these Orca procedures only when Orca is selected.
+> **Studio / Herdr:** The request and dispatch examples below describe the
+> existing Orca-backed AWO flows. For Studio Herdr use the dedicated capacity
+> section below and [AGENTS.md](../AGENTS.md). `awo request` / `awo start` do
+> not launch Herdr workers; use the Orca procedures only when Orca is selected.
 
 
 총괄 에이전트가 사용자 문장에서 **대상 저장소와 구체적인 목표**를 읽고,
@@ -113,9 +113,22 @@ AWO_PROJECTS_FILE=/absolute/path/to/projects.yaml /absolute/path/to/bin/awo \
 Orca가 실패한 뒤에는 기존 경로를 다시 확인한다. 생성된 worktree를 자동 삭제하지 않는다.
 목표에는 비밀이나 고객 본문을 넣지 않는다.
 
+<a id="studio-herdr-worktree-capacity"></a>
+
+## 스튜디오 Herdr 작업 폴더와 완료 정리
+
+Herdr에서는 기존 작업·실제 병렬 수요·한도와 파일 중복을 확인하고,
+`keeper new` 또는 `keeper adopt`로 총괄·작업·종료 예정일을 기록한다.
+총괄은 해당 프로젝트 Herdr 공간에 Codex 작업자를 배정하고 점검한다.
+테스트와 Antigravity 검수를 통과한 작업 단위마다 로컬 `main`에 병합해
+`main` 시험을 실행하고 안전 체크리스트를 통과할 때 스스로 닫는다.
+로컬 병합은 Jake 대기가 아니다. push·배포·발행·맥미니 반영·운영 DB·
+외부 발송은 별도 승인이다. 정리 거부는 우회하지 않고 보존·기록한다.
+아래 Run/lease 절차는 Orca/AWO capacity를 쓸 때만 적용한다.
+
 <a id="temporary-orchestration-capacity"></a>
 
-## 스튜디오 병렬 용량과 완료 정리 (Jake, 2026-11-03)
+## Orca를 쓸 때: 스튜디오 병렬 용량과 완료 정리 (Jake, 2026-11-03)
 
 Jake는 스튜디오에서 실제 독립 병렬 작업에 필요한 임시 용량과, 완료·테스트·독립
 검토된 작업의 로컬 `main` 통합 및 안전한 정리를 상시 허용했다. 승인된 작업 안에서는

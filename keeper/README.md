@@ -2,7 +2,7 @@
 
 독립 Python 모듈이며 AWO가 만든 작업에 한정하지 않는다. 스튜디오 전체 `~/orca/workspaces/<repo>/<task>`와 해당 원본 및 MOVED 원본 저장소, 현황판 메모와 별도 Git 스냅샷을 다룬다. AWO의 기존 명령·스케줄을 바꾸지 않는다. 설정·운영을 켜기 전 Antigravity 검수가 필요하다.
 
-- 2026-11-06 t87 결정: 전용 작업 폴더를 로컬 main에서 만들고 HERDR t1hd의 Codex가 직접 구현한다. AWO의 별도 Orca 터미널 규칙에 대한 명시적 예외다. owner=t87, task=worktree-keeper, until=2026-11-13.
+- 2026-11-06 t87 결정 당시 HERDR t1hd의 Codex가 전용 작업 폴더에서 구현했다. 이후 Studio 기본은 Herdr 작업자와 keeper 소유자 기록이며, Orca는 선택한 경우의 별도 경로다. owner=t87, task=worktree-keeper, until=2026-11-13.
 - `python3 keeper/keeper.py new <primary-repo> <task> --owner t87 --until 2026-11-13`
 - `python3 keeper/keeper.py adopt <worktree-path> --task <task> --owner t87 --until 2026-11-13`
 - `python3 keeper/keeper.py check --dry-run`은 읽기 전용이며 보고·알림·상태 파일도 쓰지 않는다. `check`는 현황판을 총괄별로 구분해 쓰고 JSON/로그를 남긴다. 다른 pane에 메시지를 전송하지 않는다. 7일 무변화 항목만 Jake 절에 표시한다.

@@ -181,11 +181,11 @@ Human approval is required for schema/migrations, authentication/authorization, 
 
 | Merge policy | Responsibility |
 | --- | --- |
-| `manual` | A human decides whether to merge. Start here. |
+| `manual` | A human decides PR/remote merge actions. Studio local `main` integration follows the policy below. |
 | `review` | The supervising workflow follows PR review. |
 | `auto` | An external orchestrator may merge low-risk work after validation. |
 
-These policies guide the supervising workflow; the CLI does not enforce approval or merge PRs. Read the [safety model](docs/safety-model.md) and [workspace contract](AGENTS.md).
+On Studio, a finished unit that passes tests and Antigravity review is integrated into local `main`, tested on `main`, then safely closed without waiting for Jake. `manual` does not add a local integration gate. Remote push, deployment, publishing, applying to the Mac mini, production DB changes and external sending remain separate approval decisions. These policies guide the supervising workflow; the CLI does not enforce approval or merge PRs. Read the [safety model](docs/safety-model.md) and [workspace contract](AGENTS.md).
 
 ## Status
 
@@ -201,7 +201,7 @@ merging remain duties of the human or supervising agent.
 
 See the [v0.2 roadmap](ROADMAP.md) and [changelog](CHANGELOG.md).
 
-## Goal-based entry
+## Goal-based entry when using Orca
 
 Register pipe-separated `aliases` in `projects.yaml`, then let the supervising
 agent pass a concrete `--goal` to `awo request`. Missing goals or ambiguous
@@ -215,7 +215,7 @@ projects return a clarification action without creating a worktree.
 Preview existing work first. Application reuses an associated goal or calls
 `awo start` with the configured base and Orca `--no-parent`. Unregistered worktrees
 require inspection before selecting `--worktree PATH` or declaring `--new-goal`.
-The default `--agent none` lets the current agent continue at the returned path.
+The default `--agent none` selects or creates a worktree only; it does not start a worker or authorize the coordinator to implement there.
 See the [entry and hub integration guide](docs/request-entry.md).
 
 For ambiguous requests, opt in with `--advise jev` to receive project/existing-goal

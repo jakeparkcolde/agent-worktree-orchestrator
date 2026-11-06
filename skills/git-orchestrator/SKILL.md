@@ -89,23 +89,21 @@ Only create stacked/child work when the new task genuinely requires an unmerged 
 
 ## Studio capacity and completed work
 
-Jake authorizes temporary capacity for actual independent parallel Studio tasks
-and local `main` integration followed by safe cleanup after testing and independent
-review. No repeat approval is needed for these actions within the authorized task;
-push, deployment, operations and stricter project/risk rules remain separate.
-Follow [the capacity procedure](../../docs/request-entry.md#temporary-orchestration-capacity).
-Inspect reuse and overlap,
-record owner, goal, limits and checkpoint in the Run, and use the smallest needed
-Run-scoped capacity overlay and official AWO creation flow. Do not edit the
-registry to bypass capacity or overwrite another Run. Release or reconcile at
-the checkpoint, including failure or cancellation, preserving excess worktrees.
+For Herdr, inspect reuse, capacity and overlap, then use `keeper new` / `adopt`
+to record the worktree's owner, task and expected end. Follow the
+[Herdr capacity guidance](../../docs/request-entry.md#studio-herdr-worktree-capacity).
+When using Orca/AWO capacity, follow its [Run-scoped lease procedure](../../docs/request-entry.md#temporary-orchestration-capacity):
+record the Run, use only the necessary overlay, and release or reconcile it.
+Never bypass a limit or overwrite another Run.
 
-Review and integrate verified work into local `main`, then preview and use official
-cleanup only after its independent review, identity, validation, session, process
-and data-preservation checks. A caller assertion is not automatic review proof.
-Preserve unmerged, unique, dirty, artifact-bearing, in-use or uncertain work and
-record deferred paths and reasons; never force a refusal. Completion does not
-grant remote push or deployment authority.
+For each completed unit, after tests and Antigravity final review pass, merge it
+into local `main`, run the project's tests on `main`, record the result, and
+close the worktree after the safety checklist. Do not defer all units to the end
+of a long task. Authorized local `main` integration does not wait for Jake;
+`merge_policy: manual` is not a local integration approval gate. Preserve dirty,
+unmerged, active, artifact-bearing or uncertain work and never force a refused
+cleanup. Remote push, deployment, publishing, applying to the Mac mini, production
+DB changes, external sending and stricter risk rules remain approval boundaries.
 
 ## Coordinator and independent worker handoff
 
@@ -218,7 +216,7 @@ git push --force
 
 If state is ambiguous, preserve the worktree and report why.
 
-## Explicit lifecycle intent
+## Explicit lifecycle intent when using Orca
 
 “This needs more fixing” continues the same task ID. “Set this aside” means save
 next action and validation, then use explicit `task park --close` from the

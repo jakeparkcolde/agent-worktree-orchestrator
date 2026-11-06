@@ -21,7 +21,7 @@ The user's goal is product work. Git/worktree lifecycle management should be han
 6. `keeper new` starts from local `main`; if a project requires a different base,
    use its authorized creation flow and `keeper adopt` the resulting worktree.
 7. Do not create speculative worktrees for future tasks.
-8. Respect `max_worktrees`; Studio capacity for actual independent parallel work is authorized and must use the scoped Run procedure below.
+8. Respect `max_worktrees`; use the applicable Herdr or Orca capacity procedure below.
 9. Before creating a new worktree, inspect existing worktrees for overlap and cleanup candidates.
 10. Do not auto-delete dirty, unique, unmerged, in-use, or uninspectable work.
 
@@ -90,18 +90,24 @@ Before work:
 
 ## Capacity and completed worktrees
 
-On the Studio, Jake authorizes the temporary capacity needed for actual independent
-parallel work and local `main` integration followed by safe cleanup after testing
-and independent review. Do not ask again for those actions within the authorized
-task. Inspect reuse and overlap first; do not create speculative worktrees. Follow
-the [capacity and close-out procedure](docs/request-entry.md#temporary-orchestration-capacity),
-including its Run record and release/recovery.
-Keep the configured limit, use keeper or the applicable official AWO flow, and
-never bypass the cap or overwrite another Run. Preserve excess or in-use worktrees when capacity is released.
+On Studio, use `keeper new` / `adopt` for the Herdr workflow, recording the
+owner, task and expected end. Inspect reuse, capacity and file overlap first;
+never open speculative worktrees or bypass a limit. See the
+[Herdr capacity guidance](docs/request-entry.md#studio-herdr-worktree-capacity).
+When using Orca/AWO capacity, use its [Run-scoped lease and recovery procedure](docs/request-entry.md#temporary-orchestration-capacity).
+Never overwrite another Run; preserve active or uncertain worktrees.
 
-This authorization does not include remote push, publishing, deployment, operating
-changes, or exceptions to stricter project/risk rules. Preserve uncertain data and
-never force a refused cleanup.
+For each finished unit, after project tests and Antigravity final review pass,
+the lead has the work merged into **local** `main` (fast-forward when possible,
+otherwise a merge commit), runs project tests on `main`, records the merge, and
+closes the worktree using the safety checklist. Do not wait until the end of a
+long task. Jake's approval is not needed for this authorized local integration;
+`merge_policy: manual` does not turn local `main` integration into a Jake gate.
+Do not force a refused cleanup: preserve data and record the reason.
+
+Remote push, deployment, publishing, applying to the Mac mini, production DB
+changes, external sending and stricter project/risk rules remain separate
+approval boundaries.
 
 ## Independent task when using Orca
 
@@ -143,7 +149,8 @@ Avoid assigning overlapping edits to parallel agents.
 5. run configured validation
 6. inspect diff
 7. classify risk
-8. follow `merge_policy`
+8. for Studio finished units, integrate local `main` and test it as above; honor
+   `merge_policy` for PR/remote decisions without inventing a local approval gate
 
 ## Risk
 

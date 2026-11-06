@@ -20,6 +20,8 @@ separately. Do not automatically send input to another pane. See `AGENTS.md`.
 The `awo start` examples in the following Orca section do not dispatch a Herdr
 worker and do not describe Herdr session state.
 
+The `awo start` line in this example applies when using Orca.
+
 ```bash
 ./bin/awo doctor
 ./bin/awo status myapp
@@ -116,8 +118,7 @@ uses path heuristics; all ignored/untracked files block removal. There is no
 verified archive command. Back up and hash-check data outside the worktree when
 needed, but do not force or bypass the CLI if it still refuses removal.
 
-The Studio capacity procedure and its current implementation status are in
-[request entry](request-entry.md#temporary-orchestration-capacity). Testing and
+Studio Herdr capacity is described in [Herdr capacity](request-entry.md#studio-herdr-worktree-capacity); the [Run-scoped procedure](request-entry.md#temporary-orchestration-capacity) applies when using Orca/AWO capacity. Testing and
 independent review permit local `main` integration and safe cleanup within the
 authorized task; remote push, deployment and production changes remain separate.
 
@@ -180,7 +181,7 @@ history; it can be resumed later.
 
 When two or more agents are working in the same checkout, the command prints a
 warning: their uncommitted changes can end up mixed in one commit. Move one of
-them to its own worktree (`awo start`).
+them to its own worktree; when using Orca, `awo start` can dispatch it.
 
 ## Work ledger and ownership
 
@@ -270,7 +271,7 @@ and reliable stacked-branch origin inference are deferred. A tiny final diff alw
 [safety model](safety-model.md) and [roadmap](../ROADMAP.md) before applying
 cleanup.
 
-## Goal request entry
+## Goal request entry when using Orca
 
 Use `awo request TEXT [--goal GOAL]` to preview alias resolution and existing work.
 Add `--apply` after inspection to reuse or create through `awo start`.
