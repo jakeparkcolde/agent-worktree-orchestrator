@@ -19,6 +19,10 @@ result = subprocess.run([str(root / "bin/awo"), "help"],
                         check=True, capture_output=True, text=True)
 assert "awo cleanup" in result.stdout
 assert "--details" in result.stdout
+result = subprocess.run([str(root / "bin/awo"), "start", "--help"],
+                        check=True, capture_output=True, text=True)
+assert "Orca-only" in result.stdout and "Herdr" in result.stdout
+assert "keeper new/adopt" in result.stdout
 result = subprocess.run([str(root / "bin/awo"), "board", "--help"],
                         check=True, capture_output=True, text=True)
 assert "--details" in result.stdout and "--json" in result.stdout

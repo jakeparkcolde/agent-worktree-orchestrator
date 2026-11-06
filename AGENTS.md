@@ -7,7 +7,7 @@ The user's goal is product work. Git/worktree lifecycle management should be han
 ## Source of truth
 
 - Project registry: `projects.yaml`
-- Git/Orca operating skill: `skills/git-orchestrator/SKILL.md`
+- Git/worktree operating skill: `skills/git-orchestrator/SKILL.md`
 - CLI entry point: `bin/awo`
 - Safety model: `docs/safety-model.md`
 
@@ -18,7 +18,8 @@ The user's goal is product work. Git/worktree lifecycle management should be han
 3. Reuse an existing worktree when the user's request is a continuation of the same goal.
 4. Independent Orca worktrees should use `--no-parent`.
 5. `--no-parent` controls Orca lineage; it does not select the Git base.
-6. Set/use the configured repo `base_ref` for independent work.
+6. `keeper new` starts from local `main`; if a project requires a different base,
+   use its authorized creation flow and `keeper adopt` the resulting worktree.
 7. Do not create speculative worktrees for future tasks.
 8. Respect `max_worktrees`; Studio capacity for actual independent parallel work is authorized and must use the scoped Run procedure below.
 9. Before creating a new worktree, inspect existing worktrees for overlap and cleanup candidates.
@@ -26,28 +27,44 @@ The user's goal is product work. Git/worktree lifecycle management should be han
 
 ## Coordinator and worker separation
 
-The primary checkout (for example `agents/main`) is the dispatcher's coordination
-context. Keep it available for assigning independent work and collecting results.
-Implementation belongs to a separate Orca agent terminal bound to the exact
-selected worktree. Creating a Git worktree alone does not complete a handoff.
+On the Studio, the project lead is Claude in Herdr. Implementation is assigned to
+a Codex worker in that project's Herdr space, bound to the exact task worktree;
+final review is Antigravity. Use `gpt-6.1-terra` and select reasoning effort for
+the task. Creating a worktree alone does not start a worker. Keep the primary
+checkout as the lead's coordination context, and verify worktree creation, worker
+readiness and turn start separately. Preserve active or ambiguous sessions and do
+not move the coordinator into a worker checkout as a dispatch fallback.
 
-- Resolve a concrete project and goal; reuse an existing worktree for the same goal.
-- Deliver the goal explicitly to the separate worker; verify the selected path.
-- Unknown terminal metadata does not prove an idle shell. Use `--new-session`
-  with exact-path reuse only when the user has established that no worker is
-  there; never bypass a positively identified agent or incomplete listing.
-- Report worktree creation, session readiness and turn start as separate states.
-- Claim a running task only when worker execution evidence supports it.
-- If dispatch fails, preserve the worktree and report the incomplete stage.
-- Never change the coordinator's directory into the worktree and implement the
-  task there as an automatic fallback. Repair or retry the independent dispatch.
-- Coordinate overlapping files before parallel dispatch; no speculative workers.
+For an authorized independent worktree, run:
 
-This is an operating contract. It does not imply background monitoring by the CLI.
+```bash
+python3 <AWO-primary>/keeper/keeper.py new <primary-repo> <task> --owner <lead-terminal> --until <YYYY-MM-DD>
+```
+
+For an existing worktree, check ownership and metadata, then run:
+
+```bash
+python3 <AWO-primary>/keeper/keeper.py adopt <path> --owner <lead-terminal> --task <task> --until <YYYY-MM-DD>
+```
+
+Respect capacity and record Run/lease information
+when AWO applies. Start the worker through Herdr with its exact `--cwd`, using
+`hc run` and `codex --no-daemon`, and place it in the project's Herdr space/tab.
+The lead monitors the worker and retains the existing approval boundaries. Do not
+automatically send input to another pane: it can submit an unsent draft.
+
+### When using Orca
+
+The existing `awo start` / Orca dispatch is still available when Orca is actually
+selected; it is not a Herdr dispatcher. Use its exact-worktree, independent agent
+terminal workflow, verify its receipt and preserve unknown or active terminals.
+Its `--new-session` requires an exact `--worktree` and prior knowledge that no
+worker is there; never bypass a known agent or incomplete listing. See
+[Orca dispatch](docs/orca-integration.md).
 
 ## Natural-language entry
 
-Use `awo request` and the workflow in `docs/request-entry.md` for hub requests.
+When using Orca, use `awo request` and the workflow in `docs/request-entry.md` for hub requests.
 The supervisor supplies a concrete goal, inspects existing work and uses the returned
 path. Default `--agent none` selects/creates a worktree only, without dispatching a
 worker. Keep the coordinator in its checkout and explicitly dispatch an authorized
@@ -64,7 +81,7 @@ Before work:
 1. identify target project
 2. load `projects.yaml`
 3. run `bin/awo status <project>`
-4. fetch remote refs
+4. inspect the configured base and fetch only when authorized
 5. inspect merge/rebase/cherry-pick state
 6. inspect active worktrees
 7. reuse same-goal worktree if present
@@ -79,16 +96,16 @@ and independent review. Do not ask again for those actions within the authorized
 task. Inspect reuse and overlap first; do not create speculative worktrees. Follow
 the [capacity and close-out procedure](docs/request-entry.md#temporary-orchestration-capacity),
 including its Run record and release/recovery.
-Keep the configured limit and use official AWO flows; never bypass the cap or
-overwrite another Run. Preserve excess or in-use worktrees when capacity is released.
+Keep the configured limit, use keeper or the applicable official AWO flow, and
+never bypass the cap or overwrite another Run. Preserve excess or in-use worktrees when capacity is released.
 
 This authorization does not include remote push, publishing, deployment, operating
 changes, or exceptions to stricter project/risk rules. Preserve uncertain data and
 never force a refused cleanup.
 
-## Independent task
+## Independent task when using Orca
 
-Use the equivalent of:
+For the optional Orca workflow, use the equivalent of:
 
 ```bash
 orca worktree create \
@@ -120,7 +137,7 @@ Avoid assigning overlapping edits to parallel agents.
 ## Before merge
 
 1. ensure intended changes are committed
-2. fetch the configured base
+2. inspect the configured base and fetch only when authorized
 3. compute ahead/behind
 4. update from base when necessary
 5. run configured validation

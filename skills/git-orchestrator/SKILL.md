@@ -1,6 +1,6 @@
 ---
 name: git-orchestrator
-description: Manage project selection, Git worktrees, Orca agent handoffs, merge readiness, risk gates, and safe cleanup.
+description: Manage project selection, Git worktrees, Herdr or Orca worker handoffs, merge readiness, risk gates, and safe cleanup.
 ---
 
 # Git Orchestrator
@@ -20,7 +20,9 @@ Priority:
 ## Natural-language entry from a hub
 
 For “AWO … work” requests, read `docs/request-entry.md` and use a fixed absolute
-CLI path and `AWO_PROJECTS_FILE`. Resolve registered aliases with `awo request`.
+CLI path and `AWO_PROJECTS_FILE`. On Studio, follow the Herdr workflow in
+`AGENTS.md`; `awo request` and `awo start` use the existing Orca integration and
+do not dispatch Herdr workers.
 Extract a concrete goal from the user's request; ask if absent. Never substitute
 a broad project name for a goal. AWO is the command prefix, not a project match.
 
@@ -39,13 +41,12 @@ choose between **① 빠른 단독 구현 (단일 에이전트)** and **② 심�
 complexity and risk (`/Users/koldeumaegmini/.claude/rules/implementation-mode-gate.md`).
 Explicitly dispatch an authorized
 independent worker and verify its exact path under the repository instructions.
-For registered work use `task resume PROJECT ID --agent codex|claude` to verify and
-switch to one existing worker, or create one only when no terminal exists.
-Unknown or multiple workers block creation.
+When using Orca, use `task resume PROJECT ID --agent codex|claude` for a registered
+worker. Unknown or multiple workers block creation in either environment.
 A hub stays on its main branch. Do not modify hub instructions automatically;
 prepare the exact integration snippet for the user when needed.
 
-Explicit user intent needs no AWO prefix. In an existing task, “another topic later”
+When using Orca, explicit user intent needs no AWO prefix. In an existing task, “another topic later”
 means `task add PROJECT GOAL --related-to CURRENT_ID` only; “open a separate task”
 means add then `task start PROJECT NEW_ID --agent codex|claude`; “return to the old
 topic” means resume its exact ID. A new idea alone never creates a window.
@@ -77,7 +78,7 @@ Only create stacked/child work when the new task genuinely requires an unmerged 
 
 1. resolve project config
 2. verify repo path
-3. fetch remote refs
+3. inspect the base and fetch remote refs only when authorized
 4. verify base ref exists
 5. detect Git operation in progress
 6. inspect dirty state
@@ -108,32 +109,26 @@ grant remote push or deployment authority.
 
 ## Coordinator and independent worker handoff
 
-Keep the primary checkout as the coordinator's dispatch context. Its role is
-project selection, goal assignment, overlap coordination and result collection.
-Actual implementation runs in a separate Orca agent terminal bound to the exact
-selected worktree. Never `cd` the coordinator into that worktree and implement
-as a fallback when independent dispatch is incomplete.
+On Studio, the Claude lead keeps the primary checkout for coordination. The
+Codex worker uses the exact task worktree in the project's Herdr space; create or
+adopt it with `keeper/keeper.py new` or `adopt`, recording lead terminal, task,
+and expected end. Use `hc run` with the exact `--cwd`, `codex --no-daemon`, and
+`gpt-6.1-terra`; choose effort to fit the task. Final review is Antigravity.
+Confirm creation, readiness and turn start separately; preserve active or unknown
+sessions. Do not automatically send input to another pane, where it may submit a
+draft. The lead monitors and closes its own completed workers under the local rules.
 
-For a new goal use AWO's start flow with an explicit task name, agent and goal.
-For the same goal select the registered existing worktree by exact path.
-Unknown terminal identity blocks reuse dispatch by default. `--new-session`
-requires `--worktree` and explicit knowledge that existing terminals contain no
-worker; it never overrides a known agent or incomplete listing. Do not infer
-idle-shell status from missing agent metadata. Verify
-the binding before reporting the handoff confirmed; do not use an implicit active terminal.
-`--no-parent` controls Orca lineage, while the configured base selects the Git
-starting point for new worktrees. Reuse must preserve existing worktree state.
+### When using Orca
 
-Report these facts separately:
-
-1. Worktree created or selected: the exact Git path is known.
-2. Session ready: a separate worker terminal exists and is bound to that path.
-3. Turn started: execution evidence confirms the worker received the goal and
-   began the task. Sending text alone must not be reported as completed work.
-
-On failure, report the last verified stage and preserve the worktree. Repair or
-retry dispatch without starting a duplicate worker. Do not claim automatic
-background monitoring or natural-language routing unless separately implemented.
+`awo start` still dispatches an independent Orca agent terminal; it does not
+launch a Herdr worker. For a new Orca goal use its explicit task and goal; for an
+existing same-goal worktree select the exact path. Unknown terminal identity
+blocks reuse by default. `--new-session` requires `--worktree` and established
+knowledge that no worker is present; it never overrides a known agent or an
+incomplete listing. Verify the returned binding before reporting handoff success;
+`--no-parent` controls Orca lineage, not the Git base. On failure preserve the
+worktree and repair the handoff without creating duplicate workers. See
+[Orca integration](../../docs/orca-integration.md).
 
 ## During work
 
@@ -142,14 +137,13 @@ background monitoring or natural-language routing unless separately implemented.
 - avoid unrelated refactors
 - add/update tests
 - periodically inspect base movement on long tasks
-- update Orca worktree comment/status when useful
+- update the appropriate Herdr or Orca worktree status when useful
 
 ## Merge readiness
 
-Fetch base and compare:
+Compare against the configured base; fetch only when separately authorized:
 
 ```bash
-git fetch --prune origin
 git rev-list --left-right --count <base>...HEAD
 ```
 

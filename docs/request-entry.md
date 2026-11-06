@@ -1,5 +1,11 @@
 # 자연어 작업 진입
 
+> **Studio / Herdr:** This document describes the existing Orca-backed AWO
+> request and dispatch flows. Studio work uses the Herdr workflow in
+> [AGENTS.md](../AGENTS.md); `awo request` / `awo start` do not launch Herdr
+> workers. Use these Orca procedures only when Orca is selected.
+
+
 총괄 에이전트가 사용자 문장에서 **대상 저장소와 구체적인 목표**를 읽고,
 `awo request`가 등록된 이름·별칭을 매칭하고 Git 상태를 확인한다.
 기본 명령은 모델을 호출하지 않는다. 원문만으로 작업 목적을 추측하지 않고,

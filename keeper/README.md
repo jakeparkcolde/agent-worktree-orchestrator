@@ -10,11 +10,11 @@
 - `python3 keeper/keeper.py snapshot [<paths>...]`은 Git refs와 object DB에 기록하며 인덱스·HEAD·작업 파일을 바꾸지 않는다. 지정 경로가 없으면 작업 폴더, 연결된 원본, MOVED 목록, `~/orca/projects/*`, `~/*-studio`, `~/agents`, `~/system-ops`, `~/security-ops`, AWO `projects.yaml`의 유효한 Git 원본을 대상으로 한다. `~/.local/state/worktree-keeper/config.json`의 `extra_repos` 배열에 절대 경로나 `~/` 경로를 추가할 수 있다. MOVED가 없는 저장소는 스튜디오 로컬 사본만 스냅샷하고 닫기는 막으며 `맥미니 확인 필요`로 표시한다. 일별 `refs/wip/<경로해시>/<YYYYMMDD>` 7개를 보존한다. 작업 상태 커밋의 부모에 스테이징 상태 커밋을 두어 둘 다 복원할 수 있다. 첫 커밋이 없는 저장소도 HEAD를 만들지 않고 보관한다. 50MB 초과·실제 비밀 추정 파일명·유니코드 충돌·서브모듈·clean filter 파일은 생략하고 JSON에 이름/사유를 기록한다. `.env.example` 같은 예시와 비밀 관련 단어가 든 소스 코드는 보관한다. 스냅샷은 백업 장치가 아니라 같은 저장소 안의 보조 보관이다.
 - 파일명 비교는 NFC로 한다. 실제 경로는 원본 철자를 유지하고 정규화 충돌은 생략한다. My Book 백업 및 해시 검증은 이 도구가 수행하지 않는다.
 
-## 준비만 한 연동
+## 현황판·예약 작업·훅
 
 - `views-worktrees.json`은 기존 `~/.config/herdr-app/mods/studio-overview/views.json`의 `views`에 추가할 항목이다. 현재 원본을 확인해 다른 항목을 보존하고 검증한 뒤 별도 적용한다.
-- `launchagents/`의 두 파일은 스튜디오의 primary checkout 경로를 가리키는 03:30 snapshot 및 04:30 check 예안이다. 설치·load하지 않았다. 실행 전 로그 디렉터리 생성과 독립 검수 및 Jake 승인이 필요하다.
-- `hooks/moved-repo-guard`는 맥미니의 pre-commit, pre-merge-commit에 공통으로 연결할 예안이다. Jake 승인 뒤 양쪽 기존 훅을 백업하고 순서를 보존해 체인하며 실행 권한을 설정해 설치하고, MOVED/미등록/누락 로그·두 훅의 거부/허용을 스크래치 저장소에서 확인한다. `core.hooksPath`가 설정된 저장소는 실제 경로를 확인한다. 설치하지 않았다.
+- `launchagents/`의 두 파일은 스튜디오 primary checkout을 가리키는 03:30 snapshot 및 04:30 check 정의다. Jake 승인에 따라 2026-11-06 스튜디오에 등록됐다. check는 총괄별 메모만 기록하며 자동 종료는 비활성이다. 첫 snapshot은 62개 성공·unborn HEAD 1개 실패였고, 수정 후 실패한 저장소만 재검증했다. 다음 정기 snapshot 성공은 아직 미확인이다.
+- `hooks/moved-repo-guard`는 Jake 승인에 따라 2026-11-06 맥미니의 MOVED 실존 저장소 18곳에 pre-commit·pre-merge-commit으로 설치됐다. 설치 당시 기존 훅과 별도 `core.hooksPath`는 없었다. 새 저장소나 기존 훅이 있으면 덮어쓰지 말고 보존·연결 방식을 확인한다. 경로별 해시와 롤백은 Studio_base `handoffs/work/2026-11-06-worktree-audit/KEEPER-INSTALL-PROGRESS-20261106.md`에 기록했다.
 
 ## 현재 제한
 

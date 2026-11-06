@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Dispatch work to an independent Orca terminal, never the caller's session."""
+"""Orca-only dispatch: start an independent Orca worker, not a Herdr worker.
+
+On Studio, use keeper new/adopt and Herdr hc for the task worktree and worker;
+see AGENTS.md. This command retains the existing Orca integration.
+"""
 import argparse
 import json
 from pathlib import Path

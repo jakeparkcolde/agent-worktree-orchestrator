@@ -77,6 +77,16 @@ Use validation commands appropriate to your project. They are guidance for the s
 
 ### 3. Start an independent task
 
+On Studio, the Claude lead uses a separate Codex worker in the project's Herdr
+space, with final review by Antigravity. Create or adopt the exact task worktree
+with [`keeper`](keeper/README.md), recording the lead, task and expected end;
+start the worker with Herdr `hc run --cwd <worktree>` and `codex --no-daemon`.
+Check worker readiness and task start separately. `awo start` below is the
+existing Orca integration; it does not start a Herdr worker. Avoid automatically
+sending input to another pane, where it can submit a person's draft.
+
+#### When using Orca
+
 ```bash
 ./bin/awo start myapp fix-login codex \
   "Fix the intermittent login failure and add regression tests."
@@ -85,7 +95,7 @@ Use validation commands appropriate to your project. They are guidance for the s
 This checks the configured base and worktree count, then requests an independent Orca worker with the explicit goal. `--no-parent` controls Orca lineage; the configured base selects the Git starting point. Inspect the dispatch receipt before claiming the worker is ready or running.
 
 The primary checkout remains the coordinator's dispatch context, available for
-other task assignments. Implementation belongs to a separate Orca worker
+other task assignments. In this Orca workflow, use a separate Orca worker
 terminal bound to the exact task worktree, with the goal explicitly delivered.
 Treat **worktree created**, **session ready**, and **turn started** as separate
 facts. If dispatch stops partway, preserve the worktree and repair the handoff;

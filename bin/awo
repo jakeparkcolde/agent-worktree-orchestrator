@@ -13,7 +13,7 @@ Usage:
   awo resource list|register|release|check|suggest ...
   awo doctor
   awo status <project>
-  awo start <project> <task-name> [agent] [goal] [--worktree PATH] [--new-session]
+  awo start <project> <task-name> [agent] [goal] [--worktree PATH] [--new-session]  (Orca only)
   awo capacity grant <project> --extra N --hours N --goal GOAL --reason TEXT --checkpoint TEXT
   awo capacity status|release|rebind|recover|sync <project>
   awo capacity reconcile <project> [--absent]

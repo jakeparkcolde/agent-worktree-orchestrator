@@ -11,6 +11,15 @@ time gate, but not the other protections. `max_worktrees` includes the primary c
 
 ## Inspect and start
 
+On Studio, the Claude lead and Codex workers use Herdr, with Antigravity final
+review. Create or adopt the task worktree using `python3 <AWO-primary>/keeper/keeper.py`
+with the lead, task and end date, then start the worker via `hc run --cwd <path>`
+using `codex --no-daemon`; confirm the worktree, session and started turn
+separately. Do not automatically send input to another pane. See `AGENTS.md`.
+
+The `awo start` examples in the following Orca section do not dispatch a Herdr
+worker and do not describe Herdr session state.
+
 ```bash
 ./bin/awo doctor
 ./bin/awo status myapp
@@ -28,10 +37,10 @@ new-worktree protection. Orca detection is a path-based inference.
 Reuse an existing worktree when continuing the same goal. `start` still uses
 the existing Orca integration; AWO does not automatically detect matching goals.
 
-## Independent worker dispatch and reuse
+## When using Orca: independent worker dispatch and reuse
 
-Keep the coordinator in its primary checkout context. Implementation must run
-in a separate Orca worker terminal for the selected worktree; creating a folder
+Keep the coordinator in its primary checkout context. In this Orca workflow,
+implementation runs in a separate Orca worker terminal for the selected worktree; creating a folder
 does not by itself start a task. Supply a concrete goal as shown above.
 
 To select an existing same-goal worktree:
