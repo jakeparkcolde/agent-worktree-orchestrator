@@ -145,6 +145,24 @@ class KeeperTests(unittest.TestCase):
             self.assertEqual(git(p,'show',ref+'^:'+name).decode(),contents[name])
         tree=git(p,'ls-tree','-r','--name-only',ref+'^').decode().splitlines()
         for name in ('service-secret.json','.env','.env.local','private.key'): self.assertNotIn(name,tree)
+    def test_snapshot_unborn_head_preserves_branch_and_index(self):
+        p=self.base/'unborn'; p.mkdir(); cmd('git','init','-q','-b','main',str(p))
+        (p/'한글.txt').write_text('working'); (p/'.env').write_text('secret')
+        index=p/'.git/index'; self.assertFalse(index.exists())
+        before=git(p,'status','--porcelain=v1','-z','--untracked-files=all')
+        result=k.snapshot(p)
+        self.assertFalse(index.exists()); self.assertEqual(before,git(p,'status','--porcelain=v1','-z','--untracked-files=all'))
+        self.assertEqual(git(p,'symbolic-ref','HEAD').strip(),b'refs/heads/main')
+        self.assertEqual(git(p,'show',result['ref']+':한글.txt'),b'working')
+        self.assertNotIn(b'.env',git(p,'ls-tree','-r','--name-only',result['ref']))
+        head=subprocess.run(['git','-C',str(p),'rev-parse','--verify','HEAD'],capture_output=True)
+        self.assertNotEqual(head.returncode,0)
+    def test_snapshot_broken_head_fails_closed(self):
+        p=self.base/'broken-head'; p.mkdir(); cmd('git','init','-q','-b','main',str(p))
+        ref=p/'.git/refs/heads/main'; ref.parent.mkdir(parents=True,exist_ok=True); ref.write_text('f'*40+'\n')
+        (p/'work.txt').write_text('preserve')
+        with self.assertRaises(RuntimeError): k.snapshot(p)
+        self.assertEqual((p/'work.txt').read_text(),'preserve')
     def test_snapshot_empty_index(self):
         p=self.tree('empty-index'); git(p,'rm','--cached','-r','.'); index=Path(k.gout(p,'rev-parse','--absolute-git-dir'))/'index'
         before=hashlib.sha256(index.read_bytes()).hexdigest(); result=k.snapshot(p)

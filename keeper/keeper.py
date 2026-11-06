@@ -395,7 +395,17 @@ def snapshot(path,when=None):
     path=Path(path)
     if path.is_symlink() or Path(gout(path,'rev-parse','--show-toplevel')).resolve()!=path.resolve():
         raise ValueError('snapshot path must be the actual checkout root')
-    head=gout(path,'rev-parse','HEAD'); gitdir=Path(gout(path,'rev-parse','--absolute-git-dir'))
+    code,head_raw,head_error=git(path,'rev-parse','--verify','HEAD')
+    if code==0:
+        head=head_raw.decode().strip()
+    else:
+        symcode,symraw,_=git(path,'symbolic-ref','--quiet','HEAD')
+        symbolic=symraw.decode('utf-8','replace').strip()
+        # Only an absent, valid branch is an unborn HEAD. Broken objects/refs fail closed.
+        if symcode or not symbolic.startswith('refs/heads/') or git(path,'check-ref-format',symbolic)[0]!=0 or git(path,'show-ref','--verify','--quiet',symbolic)[0]!=1:
+            raise RuntimeError('cannot establish HEAD or unborn branch: '+head_error)
+        head=None
+    gitdir=Path(gout(path,'rev-parse','--absolute-git-dir'))
     code,out,err=git(path,'ls-files','-z','--cached','--others','--exclude-standard',timeout=120)
     if code: raise RuntimeError(err)
     names=list(dict.fromkeys(os.fsdecode(x) for x in out.split(b'\0') if x))
@@ -432,7 +442,7 @@ def snapshot(path,when=None):
         if not live_index.is_absolute(): live_index=path/live_index
         if live_index.exists(): shutil.copyfile(live_index,idx)
         else:
-            code,_,err=git(path,'read-tree',head,env=env)
+            code,_,err=git(path,'read-tree',head if head else '--empty',env=env)
             if code: raise RuntimeError(err)
         code,staged,err=git(path,'ls-files','--stage','-z',env=env,timeout=120)
         if code: raise RuntimeError(err)
@@ -461,7 +471,8 @@ def snapshot(path,when=None):
             if code: raise RuntimeError('staged exclusion failed: '+err)
         code,stage_tree,err=git(path,'write-tree',env=env)
         if code: raise RuntimeError(err)
-        code,stage_commit,err=git(path,'commit-tree',stage_tree.strip().decode(),'-p',head,'-m','Worktree keeper staged snapshot',env=env)
+        parents=['-p',head] if head else []
+        code,stage_commit,err=git(path,'commit-tree',stage_tree.strip().decode(),*parents,'-m','Worktree keeper staged snapshot',env=env)
         if code: raise RuntimeError(err)
         code,_,err=git(path,'read-tree','--empty',env=env)
         if code: raise RuntimeError(err)
