@@ -11,6 +11,21 @@ import time
 
 ROOT = Path.home() / '.cache/context-watch'
 
+def is_descendant_of(pid):
+    """Do not bind a daemon's inherited terminal to an unrelated session."""
+    current = os.getppid()
+    for _ in range(32):
+        if current == pid:
+            return True
+        if current <= 1:
+            return False
+        try:
+            out = subprocess.run(['/bin/ps', '-o', 'ppid=', '-p', str(current)], capture_output=True, text=True, timeout=2, check=True).stdout
+            current = int(out.strip())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+    return False
+
 def prompt(data, agent, root=ROOT):
     sid = data.get('session_id')
     if not isinstance(sid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', sid):
@@ -20,6 +35,8 @@ def prompt(data, agent, root=ROOT):
         address = os.environ['HC_TERMINAL_ID']
         try:
             info = json.loads(subprocess.run(['/Users/koldeumaegmini/.local/bin/hc', 'get', address], text=True, capture_output=True, timeout=3, check=True).stdout)
+            if not is_descendant_of((info.get('foreground') or {}).get('pid')):
+                raise ValueError('terminal ownership unverifiable')
             bindings = root / 'bindings'; bindings.mkdir(exist_ok=True)
             temp = bindings / f'.{address}.{os.getpid()}.tmp'
             temp.write_text(json.dumps({'session_id': sid, 'created_ms': info['created_ms']})); os.replace(temp, bindings / (address + '.json'))
