@@ -145,6 +145,54 @@ class KeeperTests(unittest.TestCase):
             self.assertEqual(git(p,'show',ref+'^:'+name).decode(),contents[name])
         tree=git(p,'ls-tree','-r','--name-only',ref+'^').decode().splitlines()
         for name in ('service-secret.json','.env','.env.local','private.key'): self.assertNotIn(name,tree)
+    def test_snapshot_unborn_head_preserves_branch_and_index(self):
+        p=self.base/'unborn'; p.mkdir(); cmd('git','init','-q','-b','main',str(p))
+        (p/'한글.txt').write_text('working'); (p/'.env').write_text('secret')
+        index=p/'.git/index'; self.assertFalse(index.exists())
+        before=git(p,'status','--porcelain=v1','-z','--untracked-files=all')
+        result=k.snapshot(p)
+        self.assertFalse(index.exists()); self.assertEqual(before,git(p,'status','--porcelain=v1','-z','--untracked-files=all'))
+        self.assertEqual(git(p,'symbolic-ref','HEAD').strip(),b'refs/heads/main')
+        self.assertEqual(git(p,'show',result['ref']+':한글.txt'),b'working')
+        self.assertNotIn(b'.env',git(p,'ls-tree','-r','--name-only',result['ref']))
+        head=subprocess.run(['git','-C',str(p),'rev-parse','--verify','HEAD'],capture_output=True)
+        self.assertNotEqual(head.returncode,0)
+    def test_snapshot_broken_head_fails_closed(self):
+        p=self.base/'broken-head'; p.mkdir(); cmd('git','init','-q','-b','main',str(p))
+        ref=p/'.git/refs/heads/main'; ref.parent.mkdir(parents=True,exist_ok=True); ref.write_text('f'*40+'\n')
+        (p/'work.txt').write_text('preserve')
+        with self.assertRaises(RuntimeError): k.snapshot(p)
+        self.assertEqual((p/'work.txt').read_text(),'preserve')
+    def test_snapshot_corrupt_refs_do_not_write_objects_or_refs(self):
+        def inventory(gitdir):
+            result={}
+            for root in ('objects','refs'):
+                base=gitdir/root
+                for folder,dirs,files in os.walk(base,followlinks=False):
+                    for name in dirs+files:
+                        f=Path(folder)/name; key=str(f.relative_to(gitdir))
+                        if f.is_symlink(): result[key]=('link',os.readlink(f))
+                        elif f.is_file(): result[key]=('file',hashlib.sha256(f.read_bytes()).hexdigest())
+                        else: result[key]=('directory',)
+            return result
+        for kind in ('dangling-symlink','directory-file-conflict','directory-ref','noncommit-blob','broken-packed-ref'):
+            with self.subTest(kind=kind):
+                p=self.base/('corrupt-'+kind); p.mkdir(); cmd('git','init','-q','-b','main',str(p))
+                (p/'staged.txt').write_text('staged'); git(p,'add','staged.txt')
+                heads=p/'.git/refs/heads'; heads.mkdir(parents=True,exist_ok=True)
+                if kind=='dangling-symlink': (heads/'main').symlink_to('missing-ref')
+                elif kind=='directory-file-conflict':
+                    (p/'.git/HEAD').write_text('ref: refs/heads/topic/branch\n'); (heads/'topic').write_text('blocked')
+                elif kind=='directory-ref': (heads/'main').mkdir()
+                elif kind=='broken-packed-ref': (p/'.git/packed-refs').write_text('# pack-refs with: peeled fully-peeled sorted\n'+'f'*40+' refs/heads/main\n')
+                else:
+                    blob=cmd('git','-C',str(p),'hash-object','-w','staged.txt')
+                    (heads/'main').write_bytes(blob)
+                before=inventory(p/'.git'); index=(p/'.git/index').read_bytes()
+                packed=(p/'.git/packed-refs').read_bytes() if (p/'.git/packed-refs').exists() else None
+                with self.assertRaises(RuntimeError): k.snapshot(p)
+                self.assertEqual(before,inventory(p/'.git')); self.assertEqual(index,(p/'.git/index').read_bytes())
+                self.assertEqual(packed,(p/'.git/packed-refs').read_bytes() if (p/'.git/packed-refs').exists() else None)
     def test_snapshot_empty_index(self):
         p=self.tree('empty-index'); git(p,'rm','--cached','-r','.'); index=Path(k.gout(p,'rev-parse','--absolute-git-dir'))/'index'
         before=hashlib.sha256(index.read_bytes()).hexdigest(); result=k.snapshot(p)
