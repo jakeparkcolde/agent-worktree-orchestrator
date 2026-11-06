@@ -3,7 +3,6 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 from context_watch import parse_context
 from claude_capture import capture
 from prompt_hook import prompt
@@ -40,12 +39,12 @@ class ContextTest(unittest.TestCase):
             (root / 'abc.json').write_text(json.dumps({'percent':99,'updated':time.time()-2000,'agent':'claude-code'}))
             self.assertIsNone(prompt({'session_id':'abc'}, 'claude-code', root))
 
-    def test_codex_context_from_session_cache(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict('os.environ', {'HC_TERMINAL_ID':''}):
+    def test_codex_hook_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'abc.json').write_text(json.dumps({'percent':85,'updated':time.time(),'agent':'codex'}))
-            self.assertIn('총괄', prompt({'session_id':'abc'}, 'codex', root))
             self.assertIsNone(prompt({'session_id':'abc'}, 'codex', root))
+            self.assertFalse((root / 'abc.notices.json').exists())
 
 if __name__ == '__main__':
     unittest.main()

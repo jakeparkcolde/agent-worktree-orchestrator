@@ -8,7 +8,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import time
 
 HOME = Path.home()
 HC = '/Users/koldeumaegmini/.local/bin/hc'
@@ -29,12 +28,6 @@ def parse_context(screen, agent):
 def call(*args):
     return subprocess.run([HC, *args], text=True, capture_output=True, timeout=15, check=True).stdout
 
-def atomic_json(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False))
-    os.replace(tmp, path)
-
 def safe_id(s):
     return isinstance(s, str) and bool(re.fullmatch(r'[A-Za-z0-9_-]{1,128}', s))
 
@@ -50,19 +43,9 @@ def session_id(info, agent):
             return value if safe_id(value) else None
         except (OSError, ValueError):
             return None
-    if agent == 'codex':
-        # Hook supplies session_id and the live terminal identity. Binding includes
-        # terminal creation time to avoid attributing a recycled terminal address.
-        try:
-            data = json.loads((CACHE / 'bindings' / (info['address'] + '.json')).read_text())
-            sid = data.get('session_id')
-            if data.get('created_ms') == info.get('created_ms') and safe_id(sid):
-                return sid
-        except (OSError, ValueError, KeyError):
-            pass
     return None
 
-def scan(write_cache=False):
+def scan():
     hits, errors = [], []
     listing = json.loads(call('ls', '--json'))['terminals']
     for t in listing:
@@ -75,8 +58,6 @@ def scan(write_cache=False):
             if pct is None:
                 continue
             sid = session_id(info, t['agent'])
-            if write_cache and t['agent'] == 'codex' and sid:
-                atomic_json(CACHE / (sid + '.json'), {'session_id': sid, 'percent': pct, 'updated': time.time(), 'agent': 'codex'})
             if pct >= 80:
                 hits.append({'address': address, 'agent': t['agent'], 'percent': pct, 'where': t.get('where', ''), 'parent': t.get('parent') or info.get('parent') or (info.get('labels') or {}).get('board.parent'), 'session_known': bool(sid)})
         except (subprocess.SubprocessError, ValueError, OSError) as e:
@@ -90,7 +71,7 @@ def main():
     args = ap.parse_args()
     if args.dry_run and args.apply:
         ap.error('choose --dry-run or --apply')
-    hits, errors = scan(write_cache=args.apply)
+    hits, errors = scan()
     if args.apply:
         lines = ['# 컨텍스트 현황', '', '## 총괄 할 일', '']
         for hit in hits:
