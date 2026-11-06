@@ -329,7 +329,10 @@ def new(repo,task,owner,until,root):
 def is_secret(path): return any(SECRET.search(part) for part in Path(path).parts)
 
 def snapshot(path,when=None):
-    path=Path(path); head=gout(path,'rev-parse','HEAD'); gitdir=Path(gout(path,'rev-parse','--absolute-git-dir'))
+    path=Path(path)
+    if path.is_symlink() or Path(gout(path,'rev-parse','--show-toplevel')).resolve()!=path.resolve():
+        raise ValueError('snapshot path must be the actual checkout root')
+    head=gout(path,'rev-parse','HEAD'); gitdir=Path(gout(path,'rev-parse','--absolute-git-dir'))
     code,out,err=git(path,'ls-files','-z','--cached','--others','--exclude-standard',timeout=120)
     if code: raise RuntimeError(err)
     names=list(dict.fromkeys(os.fsdecode(x) for x in out.split(b'\0') if x))
@@ -469,7 +472,8 @@ def main(argv=None):
         paths=list(dict.fromkeys(paths))
         # Broken/shared metadata are excluded to prevent use of the wrong worktree index.
         paths=[p for p in paths if not p.is_symlink()]
-        counts=collections.Counter(str(metadata(p)) for p in paths if metadata(p))
+        known=list(dict.fromkeys(paths+inventory(a.root)))
+        counts=collections.Counter(str(metadata(p)) for p in known if not p.is_symlink() and metadata(p))
         results=[]
         for path in paths:
             m=metadata(path)

@@ -115,6 +115,15 @@ class KeeperTests(unittest.TestCase):
         (state/'state.json').write_text(json.dumps(saved))
         k.write_report(k.check(self.root,self.ctx),state,board,False)
         self.assertIn('변화 없음 8',board.read_text())
+    def test_snapshot_explicit_shared_metadata_rejected(self):
+        original=self.tree('original'); other=self.root/'repo'/'copy'; other.mkdir()
+        (other/'.git').write_text((original/'.git').read_text())
+        with mock.patch('sys.stdout'), mock.patch.object(k,'snapshot') as snap:
+            code=k.main(['snapshot',str(original),'--root',str(self.root),'--state-dir',str(self.base/'state')])
+        self.assertEqual(code,1); snap.assert_not_called()
+    def test_snapshot_rejects_subdirectory(self):
+        p=self.tree('sub'); (p/'folder').mkdir()
+        with self.assertRaises(ValueError): k.snapshot(p/'folder')
     def test_safe_close_requires_owner_and_preserves_branch(self):
         p=self.tree('close'); report=k.check(self.root,self.ctx); item=report['items'][0]
         with mock.patch.object(k,'check',return_value=report):
