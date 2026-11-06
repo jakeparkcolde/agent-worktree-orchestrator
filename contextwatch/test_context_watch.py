@@ -46,5 +46,40 @@ class ContextTest(unittest.TestCase):
             self.assertIsNone(prompt({'session_id':'abc'}, 'codex', root))
             self.assertFalse((root / 'abc.notices.json').exists())
 
+
+class HookProcessTest(unittest.TestCase):
+    def run_hook(self, script, payload, home, *args):
+        import os, subprocess, sys
+        path = Path(__file__).parent / script
+        return subprocess.run([sys.executable, str(path), *args], input=payload, text=True,
+                              capture_output=True, timeout=3, env={**os.environ, 'HOME':str(home)})
+
+    def test_non_dict_stdin_and_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / '.cache/context-watch'; root.mkdir(parents=True)
+            for raw in ('null', '[]', '42'):
+                for script, args in (('claude_capture.py', ()), ('prompt_hook.py', ('claude-code',))):
+                    r = self.run_hook(script, raw, tmp, *args)
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+                (root / 'abc.json').write_text(raw)
+                r = self.run_hook('prompt_hook.py', '{"session_id":"abc"}', tmp, 'claude-code')
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+            (root / 'abc.json').write_text(json.dumps({'percent':90,'updated':time.time(),'agent':'claude-code'}))
+            for raw in ('null', '[]', '42'):
+                (root / 'abc.notices.json').write_text(raw)
+                r = self.run_hook('prompt_hook.py', '{"session_id":"abc"}', tmp, 'claude-code')
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+
+    def test_lock_contention_skips_without_waiting(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / '.cache/context-watch'; root.mkdir(parents=True)
+            (root / 'abc.json').write_text(json.dumps({'percent':90,'updated':time.time(),'agent':'claude-code'}))
+            with (root / 'abc.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                r = self.run_hook('prompt_hook.py', '{"session_id":"abc"}', tmp, 'claude-code')
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+                self.assertFalse((root / 'abc.notices.json').exists())
+
 if __name__ == '__main__':
     unittest.main()

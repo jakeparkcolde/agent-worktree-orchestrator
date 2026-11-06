@@ -7,8 +7,13 @@ import sys
 import time
 
 def capture(data, root):
+    if not isinstance(data, dict) or os.getpid() <= 0:
+        return False
     sid = data.get('session_id')
-    remaining = (data.get('context_window') or {}).get('remaining_percentage')
+    window = data.get('context_window')
+    if not isinstance(window, dict):
+        return False
+    remaining = window.get('remaining_percentage')
     if not isinstance(sid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', sid) or isinstance(remaining, bool) or not isinstance(remaining, (int, float)) or not 0 <= remaining <= 100:
         return False
     root.mkdir(parents=True, exist_ok=True)
@@ -21,5 +26,5 @@ def capture(data, root):
 if __name__ == '__main__':
     try:
         capture(json.load(sys.stdin), Path.home() / '.cache/context-watch')
-    except (ValueError, OSError, TypeError):
+    except Exception:
         pass
