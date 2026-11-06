@@ -1,0 +1,25 @@
+# Studio worktree keeper
+
+독립 Python 모듈이며 AWO가 만든 작업에 한정하지 않는다. 스튜디오 전체 `~/orca/workspaces/<repo>/<task>`와 해당 원본 및 MOVED 원본 저장소, 현황판 메모와 별도 Git 스냅샷을 다룬다. AWO의 기존 명령·스케줄을 바꾸지 않는다. 설정·운영을 켜기 전 Antigravity 검수가 필요하다.
+
+- 2026-11-06 t87 결정: 전용 작업 폴더를 로컬 main에서 만들고 HERDR t1hd의 Codex가 직접 구현한다. AWO의 별도 Orca 터미널 규칙에 대한 명시적 예외다. owner=t87, task=worktree-keeper, until=2026-11-13.
+- `python3 keeper/keeper.py new <primary-repo> <task> --owner t87 --until 2026-11-13`
+- `python3 keeper/keeper.py adopt <worktree-path> --task <task> --owner t87 --until 2026-11-13`
+- `python3 keeper/keeper.py check --dry-run`은 읽기 전용이며 보고·알림·상태 파일도 쓰지 않는다. `check`는 현황판과 JSON/로그를 쓰고 `--notify`는 소유자에게 변한 항목만 전송한다. 7일 무변화 항목만 Jake 절에 표시한다.
+- `check --close`도 기본 비활성. 2026-11-20 이후 총괄이 확인한 뒤 `~/.local/state/worktree-keeper/config.json`에 `{"auto_close": true, "auto_close_after": "2026-11-20"}`를 명시해야 시도한다. 소유자 미지정, ignored 데이터, 미확인 세션·프로세스, 열린 파일, 손상/공유 메타데이터, 변경, 로컬 main 미병합, plist 참조는 보존하며 분기는 삭제하지 않는다. 실제 작업에 사용하기 전 독립 검수와 실행 경계 재검토가 필요하다.
+- `python3 keeper/keeper.py snapshot [<paths>...]`은 Git refs와 object DB에 기록하며 인덱스·HEAD·작업 파일을 바꾸지 않는다. 지정 경로가 없으면 작업 폴더와 발견 가능한 원본 및 MOVED 저장소를 대상으로 한다. 일별 `refs/wip/<경로해시>/<YYYYMMDD>` 7개를 보존한다. 작업 상태 커밋의 부모에 스테이징 상태 커밋을 두어 둘 다 복원할 수 있다. 50MB 초과·비밀 추정 이름·유니코드 충돌·서브모듈은 생략하고 JSON에 이름/사유를 기록한다. 스냅샷은 백업 장치가 아니라 같은 저장소 안의 보조 보관이다.
+- 파일명 비교는 NFC로 한다. 실제 경로는 원본 철자를 유지하고 정규화 충돌은 생략한다. My Book 백업 및 해시 검증은 이 도구가 수행하지 않는다.
+
+## 준비만 한 연동
+
+- `views-worktrees.json`은 기존 `~/.config/herdr-app/mods/studio-overview/views.json`의 `views`에 추가할 항목이다. 현재 원본을 확인해 다른 항목을 보존하고 검증한 뒤 별도 적용한다.
+- `launchagents/`의 두 파일은 스튜디오의 primary checkout 경로를 가리키는 03:30 snapshot 및 04:30 check 예안이다. 설치·load하지 않았다. 실행 전 로그 디렉터리 생성과 독립 검수 및 Jake 승인이 필요하다.
+- `hooks/moved-repo-guard`는 맥미니의 pre-commit, pre-merge-commit에 공통으로 연결할 예안이다. Jake 승인 뒤 양쪽 기존 훅을 백업하고 순서를 보존해 체인하며 실행 권한을 설정해 설치하고, MOVED/미등록/누락 로그·두 훅의 거부/허용을 스크래치 저장소에서 확인한다. `core.hooksPath`가 설정된 저장소는 실제 경로를 확인한다. 설치하지 않았다.
+
+## 현재 제한
+
+- 15%p 주간 Codex 사용량은 프로젝트 귀속·중복 세션의 신뢰성 검증이 필요하므로 미구현.
+- 검수 통과 판독은 루트 또는 `docs/PROGRESS.md`에 `Antigravity ... PASS`가 한 줄에 있는 경우만 인식하고, 파일 mtime이 마지막 검수 시각의 보수적 대용이다. 다른 형식은 놓칠 수 있다.
+- 디스크 크기는 `du -skx` 할당량이다. 3개 이상 review-draft는 작업 폴더와 발견한 원본의 `projects/` 아래 최대 4단계에서 확인한다.
+- `hc`의 launch cwd 및 `lsof`는 즉시 변경될 수 있으며 소유자 불명과 오류는 닫지 않는다. 자동 종료는 다른 작업이 동시에 시작하는 경쟁을 완전히 배제하지 못한다.
+- 스냅샷은 실행 시점의 작업 파일을 읽으므로 동시 쓰기 중에는 일관된 시점 보장을 못 한다. 복구 전에 두 스냅샷 트리와 제외 목록을 확인한다. 알려진 비밀 이름만 제외하며 다른 이름의 비밀은 탐지하지 못한다.

@@ -1,0 +1,22 @@
+#!/bin/sh
+# Install only after Jake approves; chain existing hooks instead of overwriting.
+set -eu
+model=$(/usr/sbin/sysctl -n hw.model) || { echo 'keeper: cannot identify this Mac; commit refused' >&2; exit 1; }
+[ "$model" = Mac16,10 ] || exit 0
+common=$(git rev-parse --path-format=absolute --git-common-dir) || { echo 'keeper: cannot identify repository; commit refused' >&2; exit 1; }
+exec /usr/bin/python3 - "$common" <<'PY'
+import os, pathlib, re, sys
+common=pathlib.Path(sys.argv[1]).resolve()
+if common.name != '.git':
+    print('keeper: nonstandard Git common directory; commit refused',file=sys.stderr); sys.exit(1)
+root=common.parent
+moved=pathlib.Path.home()/'.local/share/studio-setup/moved.log'
+try: lines=moved.read_text().splitlines()
+except OSError:
+    print('keeper: moved.log unavailable on Mac mini; commit refused',file=sys.stderr); sys.exit(1)
+for line in lines:
+    match=re.search(r'\bMOVED\s+(\S+)',line)
+    if match and (pathlib.Path.home()/match.group(1)).resolve()==root:
+        print('keeper: this repository is Studio-primary; commit on the Studio',file=sys.stderr); sys.exit(1)
+sys.exit(0)
+PY

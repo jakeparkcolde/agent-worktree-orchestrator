@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""Studio-wide worktree inventory and opt-in safety snapshots; standard library only."""
+from __future__ import annotations
+import argparse
+import collections
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from pathlib import Path
+
+HOME = Path.home()
+ROOT = HOME / 'orca/workspaces'
+STATE = HOME / '.local/state/worktree-keeper'
+BOARD = HOME / 'orca/projects/Studio_base/dashboard/status/worktrees.md'
+MOVED = HOME / '.local/share/studio-setup/moved.log'
+LAUNCH = HOME / 'Library/LaunchAgents'
+AUTO_AFTER = dt.date(2026, 11, 20)
+SECRET = re.compile(r'(^\.env|^\.(netrc|npmrc|pypirc)$|^id_(rsa|dsa|ecdsa|ed25519)(\.|$)|(^|[._-])(secret|password|passwd|credential|token|private[_-]?key)([._-]|$)|\.(pem|p12|pfx|key)$)', re.I)
+MAX_FILE = 50_000_000
+GB = 1_000_000_000
+
+def nfc(value):
+    return unicodedata.normalize('NFC', str(value))
+
+def run(argv, cwd=None, env=None, timeout=30, data=None):
+    try:
+        p = subprocess.run([str(x) for x in argv], cwd=cwd, env=env, input=data,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr.decode('utf-8', 'replace').strip()
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 125, b'', str(e)
+
+def git(path, *args, env=None, data=None, timeout=60):
+    e = os.environ.copy(); e['GIT_OPTIONAL_LOCKS'] = '0'
+    if env: e.update(env)
+    return run(['git', '--no-optional-locks', '-C', path, *args], env=e, timeout=timeout, data=data)
+
+def gout(path, *args):
+    code, out, err = git(path, *args)
+    if code: raise RuntimeError(err or f'git exited {code}')
+    return out.decode('utf-8', 'surrogateescape').strip()
+
+def iso(): return dt.datetime.now(dt.timezone.utc).isoformat()
+
+def atomic_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as f:
+        json.dump(value, f, ensure_ascii=False, indent=2); f.write('\n'); temp = f.name
+    os.replace(temp, path)
+
+def metadata(path):
+    dot = path / '.git'
+    if not dot.is_file() or dot.is_symlink(): return None
+    try:
+        s = dot.read_text().strip()
+        if not s.startswith('gitdir: '): return None
+        target = Path(s[8:]); return (path / target).resolve() if not target.is_absolute() else target.resolve()
+    except (OSError, UnicodeError): return None
+
+def inventory(root):
+    items=[]
+    if not root.is_dir(): return items
+    for repo in sorted(root.iterdir()):
+        if not repo.is_dir() or repo.is_symlink(): continue
+        for path in sorted(repo.iterdir()):
+            if path.is_symlink() or path.is_dir(): items.append(path)
+    return items
+
+def owner_for(path):
+    m=metadata(path)
+    if not m: return {}
+    try:
+        obj=json.loads((m/'keeper.json').read_text())
+        return obj if isinstance(obj,dict) else {}
+    except (OSError, ValueError): return {}
+
+def classify(path, shared, context):
+    item={'path':str(path), 'owner':owner_for(path).get('owner'), 'flags':[], 'reasons':[]}
+    if path.is_symlink():
+        item.update(kind='symlink', classification='D'); item['reasons'].append('symlink'); return item
+    m=metadata(path)
+    if m is None or not m.is_dir():
+        item.update(kind='broken-git', classification='D'); item['reasons'].append('missing or broken git metadata'); return item
+    if str(m) in shared:
+        item.update(kind='shared-metadata', classification='D'); item['reasons'].append('metadata shared by multiple paths'); return item
+    try:
+        reverse=(m/'gitdir').read_text().strip()
+        if Path(reverse).resolve() != (path/'.git').resolve(): raise ValueError('reverse pointer mismatch')
+        if Path(gout(path,'rev-parse','--show-toplevel')).resolve() != path.resolve(): raise ValueError('git root mismatch')
+        item['head']=gout(path,'rev-parse','HEAD')
+        item['branch']=gout(path,'symbolic-ref','--quiet','--short','HEAD') if git(path,'symbolic-ref','--quiet','--short','HEAD')[0]==0 else None
+        status=git(path,'status','--porcelain=v1','-z','--untracked-files=all',timeout=120)
+        if status[0]: raise ValueError('status failed: '+status[2])
+        entries=status[1].split(b'\0'); entries=[x for x in entries if x]
+        item['changes']=len(entries)
+        signature=hashlib.sha256(status[1])
+        large=[]
+        for entry in entries:
+            if len(entry)<4: continue
+            name=os.fsdecode(entry[3:]); f=path/name
+            try:
+                st=f.lstat(); signature.update(os.fsencode(name)); signature.update(f'{st.st_size}:{st.st_mtime_ns}'.encode())
+                if entry.startswith(b'?? ') and st.st_size>100_000_000: large.append(nfc(name))
+            except OSError: pass
+        item['change_signature']=signature.hexdigest(); item['large_untracked']=large[:50]
+        ignored=git(path,'ls-files','--others','--ignored','--exclude-standard','--directory','-z',timeout=120)
+        if ignored[0]: raise ValueError('ignored scan failed: '+ignored[2])
+        item['ignored_present']=bool(ignored[1])
+        # Filenames only. Ignored directories are conservatively preserved regardless of contents.
+        names=[os.fsdecode(x[3:]) for x in entries if len(x)>3]+[os.fsdecode(x) for x in ignored[1].split(b'\0') if x]
+        tracked=git(path,'ls-files','-z',timeout=120)
+        if tracked[0]: raise ValueError('tracked files scan failed')
+        names += [os.fsdecode(x) for x in tracked[1].split(b'\0') if x]
+        item['secret_names']=[nfc(x) for x in names if any(SECRET.search(c) for c in Path(x).parts)][:50]
+        merged=git(path,'merge-base','--is-ancestor','HEAD','refs/heads/main')[0]
+        if merged not in (0,1): raise ValueError('local main/merge check unavailable')
+        item['merged']=merged==0
+        behind=git(path,'rev-list','--count','HEAD..refs/heads/main')
+        if behind[0]: raise ValueError('behind count unavailable')
+        item['behind']=int(behind[1])
+        sz=run(['du','-skx',path],timeout=180)
+        if sz[0]: raise ValueError('size check failed: '+sz[2])
+        item['bytes']=int(sz[1].split()[0])*1024
+        item['plist_refs']=[p for p,b in context['plists'] if nfc(path) in nfc(b.decode('utf-8','replace'))]
+        item['users']=[v for v in context['users'] if nfc(v)==nfc(path) or nfc(v).startswith(nfc(path)+'/')]
+        # Running processes can have files open with a cwd elsewhere; check on closure separately.
+        item['review_pass_age_hours']=review_age(path)
+        for episode, count in review_drafts(path):
+            if count>=3: item['flags'].append(f'review drafts {count}: {episode}')
+        if item['behind']>20: item['flags'].append(f'behind main {item["behind"]} commits')
+        if not item['merged'] and item['review_pass_age_hours'] is not None and item['review_pass_age_hours']>24:
+            item['flags'].append('review passed >24h but not merged')
+        if item['bytes']>20*GB: item['flags'].append('over 20 GB')
+        if item['plist_refs'] or item['secret_names'] or item['large_untracked'] or item['bytes']>20*GB:
+            item['classification']='D'
+        elif item['users']: item['classification']='C'
+        elif item['changes'] or not item['merged']: item['classification']='B'
+        else: item['classification']='A'
+        if item['ignored_present']: item['reasons'].append('ignored data requires preservation')
+        if not context['complete']: item['reasons'].append('holder or plist inventory unavailable; closure prohibited')
+        item['kind']='worktree'
+    except (OSError, ValueError, RuntimeError) as e:
+        item.update(kind='uninspectable',classification='D'); item['reasons'].append(str(e))
+    return item
+
+def review_age(path):
+    found=[]
+    # Explicit progress file only, not arbitrary file contents.
+    for file in (path/'PROGRESS.md',path/'docs/PROGRESS.md'):
+        try:
+            if file.stat().st_size>2_000_000: continue
+            if re.search(r'(?im)^.*antigravity.*\bpass(?:ed)?\b.*$',file.read_text(errors='replace')):
+                found.append((dt.datetime.now().timestamp()-file.stat().st_mtime)/3600)
+        except OSError: pass
+    return max(found) if found else None
+
+def review_drafts(path):
+    found=[]; base=path/'projects'
+    if not base.is_dir() or base.is_symlink(): return found
+    try:
+        device=base.stat().st_dev
+        for directory,dirs,_ in os.walk(base,followlinks=False):
+            parent=Path(directory); depth=len(parent.relative_to(base).parts)
+            if parent.stat().st_dev!=device: dirs[:]=[]; continue
+            drafts=[d for d in dirs if d.startswith('review-draft-') and not (parent/d).is_symlink() and (parent/d).stat().st_dev==device]
+            if len(drafts)>=3: found.append((str(parent),len(drafts)))
+            dirs[:]=[d for d in dirs if not d.startswith('review-draft-') and d not in ('.git','node_modules','.next','renders','assets','flow-downloads','evidence') and not (parent/d).is_symlink()] if depth<4 else []
+    except OSError: pass
+    return found
+
+def context():
+    users=[]; plists=[]; complete=True
+    code,out,_=run(['lsof','-n','-P','-a','-d','cwd','-F','n'],timeout=60)
+    if code: complete=False
+    else: users += [os.fsdecode(x[1:]) for x in out.splitlines() if x.startswith(b'n/')]
+    code,out,_=run(['hc','ls','--json'],timeout=30)
+    if code: complete=False
+    else:
+        try:
+            for t in json.loads(out).get('terminals',[]):
+                # Remote sessions may have the same absolute path on another machine.
+                if '/' not in t.get('address','') and t.get('state')=='live' and t.get('cwd'): users.append(t['cwd'])
+        except (ValueError,TypeError): complete=False
+    try:
+        for p in LAUNCH.glob('*.plist'):
+            try: plists.append((str(p),p.read_bytes()))
+            except OSError: complete=False
+    except OSError: complete=False
+    return dict(users=users,plists=plists,complete=complete)
+
+def check(root,ctx=None):
+    paths=inventory(root); metas=collections.Counter(str(metadata(p)) for p in paths if not p.is_symlink() and metadata(p))
+    shared={m for m,c in metas.items() if c>1}; ctx=ctx or context()
+    items=[classify(p,shared,ctx) for p in paths]
+    path_counts=collections.Counter(nfc(str(p)) for p in paths)
+    for item in items:
+        if path_counts[nfc(item['path'])]>1:
+            item['classification']='D'; item['kind']='unicode-collision'; item['reasons'].append('NFC path collision')
+    primaries=moved_roots()
+    for path in paths:
+        if path.is_symlink() or not metadata(path): continue
+        code,out,_=git(path,'worktree','list','--porcelain','-z')
+        if code==0 and out.startswith(b'worktree '): primaries.append(Path(os.fsdecode(out.split(b'\0',1)[0][9:])))
+    main_alerts=[]
+    for primary in dict.fromkeys(primaries):
+        for episode,count in review_drafts(primary): main_alerts.append({'path':episode,'count':count})
+    try: free=shutil.disk_usage(root if root.exists() else HOME).free
+    except OSError: free=None
+    return {'timestamp':iso(),'root':str(root),'items':items,'free_bytes':free,'context_complete':ctx['complete'],'main_review_drafts':main_alerts}
+
+def fingerprint(item):
+    # Exclude timestamps and disk size jitter; a new HEAD/status/condition restarts the 7-day clock.
+    obj={k:item.get(k) for k in ('classification','head','changes','change_signature','merged','behind','flags','reasons','secret_names','plist_refs')}
+    return hashlib.sha256(json.dumps(obj,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+
+def write_report(report,state_dir,board,notify=False):
+    state_file=state_dir/'state.json'
+    try: state=json.loads(state_file.read_text())
+    except (OSError,ValueError): state={}
+    now=dt.datetime.now(dt.timezone.utc); today=now.date().isoformat(); current={}
+    for item in report['items']:
+        if item['classification'] not in ('B','D') and not item.get('flags'): continue
+        key=nfc(item['path']); fp=fingerprint(item); old=state.get(key,{})
+        first=old.get('first_seen',now.isoformat()) if old.get('fingerprint')==fp else now.isoformat()
+        try: age=(now-dt.datetime.fromisoformat(first)).total_seconds()/86400
+        except ValueError: age=0; first=now.isoformat()
+        item['unchanged_days']=round(age,1); item['jake_waiting']=age>7
+        row={'fingerprint':fp,'first_seen':first,'last_notified_fingerprint':old.get('last_notified_fingerprint'),'last_notified_date':old.get('last_notified_date')}
+        targets={item.get('owner') or 't87'}
+        if any('over 20 GB' in flag for flag in item.get('flags',[])): targets.add('t87')
+        if any('review drafts' in flag for flag in item.get('flags',[])): targets.add('t1df')
+        messages=old.get('messages',{})
+        for target in sorted(targets):
+            sent=messages.get(target,{})
+            if notify and sent.get('fingerprint')!=fp and sent.get('date')!=today:
+                details=item.get('flags',[])+item.get('reasons',[])
+                if item.get('changes'): details.append(f"미커밋 {item['changes']}건")
+                if item.get('merged') is False: details.append('로컬 main 미병합')
+                if item.get('secret_names'): details.append('비밀 추정 이름 존재')
+                if item.get('large_untracked'): details.append('100MB 초과 미추적 파일 존재')
+                if item.get('plist_refs'): details.append('LaunchAgent 참조 존재')
+                msg='작업 폴더 확인: '+item['path']+' ['+item['classification']+'] '+', '.join(details)
+                code,_,err=run(['hc','send',target,msg],timeout=20)
+                if code==0: messages[target]={'fingerprint':fp,'date':today}
+                else: item.setdefault('notification_errors',[]).append(target+': '+err)
+        row['messages']=messages
+        current[key]=row
+    for alert in report.get('main_review_drafts',[]):
+        key='__draft__:'+nfc(alert['path']); old=state.get(key,{}); fp=str(alert['count'])
+        if notify and old.get('fingerprint')!=fp and old.get('date')!=today:
+            code,_,err=run(['hc','send','t1df',f"내장 review-draft {alert['count']}개: {alert['path']}"],timeout=20)
+            if code==0: old={'fingerprint':fp,'date':today}
+            else: alert['notification_error']=err
+        current[key]=old
+    if report['free_bytes'] is not None and report['free_bytes']<300*GB:
+        disk_key='__internal_disk_low__'; old=state.get(disk_key,{})
+        if notify and not old.get('notified'):
+            code,_,err=run(['hc','send','t87',f"스튜디오 내장 여유 공간 300 GB 미만: {report['free_bytes']/GB:.1f} GB"],timeout=20)
+            if code==0: old['notified']=True
+            else: report['disk_notification_error']=err
+        current[disk_key]=old
+    counts=collections.Counter(i['classification'] for i in report['items'])
+    lines=['# 작업 폴더 현황',f"점검: {report['timestamp']}",'','## Jake 결정 대기']
+    waiting=[i for i in report['items'] if i.get('jake_waiting')]
+    lines += [f"- {i['path']} — {i['classification']}, 변화 없음 {i['unchanged_days']}일" for i in waiting] or ['- 없음']
+    lines += ['', '## 요약', '- '+', '.join(f'{c}: {counts[c]}' for c in 'ABCD'),f"- 내장 여유: {report['free_bytes']/GB:.1f} GB" if report['free_bytes'] is not None else '- 디스크 여유 확인 실패', '', '## 후보와 확인 항목']
+    for alert in report.get('main_review_drafts',[]): lines.append(f"- 원본 회차 review-draft {alert['count']}개: `{alert['path']}`")
+    for i in report['items']:
+        if i['classification']=='C' and not i.get('flags'): continue
+        lines.append(f"- **{i['classification']}** `{i['path']}` — "+', '.join(i.get('flags',[])+i.get('reasons',[])))
+    board.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=board.parent,delete=False) as f:
+        f.write('\n'.join(lines)+'\n'); board_temp=f.name
+    os.replace(board_temp,board)
+    atomic_json(state_file,current); atomic_json(state_dir/'latest.json',report)
+    with (state_dir/'runs.jsonl').open('a',encoding='utf-8') as f: f.write(json.dumps({'timestamp':iso(),'counts':dict(counts),'free_bytes':report['free_bytes']},ensure_ascii=False)+'\n')
+
+def safe_close(item, root):
+    # Fresh global inventory catches duplicates and state transitions, then lsof +D checks open files.
+    fresh=check(root); candidate=next((i for i in fresh['items'] if i['path']==item['path']),None)
+    if not candidate or candidate['classification']!='A' or not re.fullmatch(r't[0-9a-z]+',candidate.get('owner') or '') or candidate.get('ignored_present') or not fresh['context_complete']:
+        return False,'safety recheck failed or ignored data exists'
+    p=Path(item['path']); code,out,err=run(['lsof','+D',p],timeout=90)
+    if code==0 or out: return False,'open files found'
+    if code!=1 or err: return False,'lsof failed or incomplete: '+err
+    # Locked worktrees and Git refusing removal are preserved, never forced.
+    code,listing,err=git(p,'worktree','list','--porcelain','-z')
+    if code or not listing.startswith(b'worktree '): return False,'primary checkout unavailable'
+    primary=os.fsdecode(listing.split(b'\0',1)[0][9:])
+    code,_,err=git(primary,'worktree','remove',str(p),timeout=120)
+    return code==0,err
+
+def adopt(path,owner,task,until):
+    path=Path(path).absolute()
+    if path.is_symlink(): raise ValueError('symlink cannot be adopted')
+    m=metadata(path)
+    if not m or not m.is_dir(): raise ValueError('not a linked git worktree')
+    if Path((m/'gitdir').read_text().strip()).resolve() != (path/'.git').resolve(): raise ValueError('metadata reverse pointer mismatch')
+    duplicates=[p for p in inventory(ROOT) if not p.is_symlink() and metadata(p)==m]
+    if len(duplicates)>1: raise ValueError('metadata shared')
+    dt.date.fromisoformat(until)
+    if not re.fullmatch(r't[0-9a-z]+',owner): raise ValueError('owner must be a local hc terminal id')
+    atomic_json(m/'keeper.json',{'owner':owner,'task':task,'until':until,'path':str(path),'updated':iso()})
+    return m/'keeper.json'
+
+def new(repo,task,owner,until,root):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*',task) or task in ('.','..'): raise ValueError('invalid task')
+    dt.date.fromisoformat(until)
+    if not re.fullmatch(r't[0-9a-z]+',owner): raise ValueError('invalid owner')
+    repo=Path(repo).resolve(); top=Path(gout(repo,'rev-parse','--show-toplevel')).resolve()
+    if repo!=top: raise ValueError('repo must be primary checkout root')
+    target=root/repo.name/task
+    if target.exists() or target.is_symlink(): raise ValueError('target exists')
+    target.parent.mkdir(parents=True,exist_ok=True)
+    code,_,err=git(repo,'worktree','add','-b','keeper/'+task,str(target),'main',timeout=120)
+    if code: raise RuntimeError(err)
+    try: adopt(target,owner,task,until)
+    except Exception as e: raise RuntimeError(f'worktree created at {target}, owner write failed; preserve and adopt manually: {e}') from e
+    return target
+
+def is_secret(path): return any(SECRET.search(part) for part in Path(path).parts)
+
+def snapshot(path,when=None):
+    path=Path(path); head=gout(path,'rev-parse','HEAD'); gitdir=Path(gout(path,'rev-parse','--absolute-git-dir'))
+    code,out,err=git(path,'ls-files','-z','--cached','--others','--exclude-standard',timeout=120)
+    if code: raise RuntimeError(err)
+    names=list(dict.fromkeys(os.fsdecode(x) for x in out.split(b'\0') if x))
+    # NFC comparison detects ambiguous HFS+/APFS spellings, never merges collisions.
+    norm=collections.defaultdict(list)
+    for name in names: norm[nfc(name)].append(name)
+    collisions={name for variants in norm.values() if len(set(variants))>1 for name in variants}
+    skipped=[]; eligible=[]
+    for name in names:
+        f=path/name
+        if name in collisions: skipped.append({'path':nfc(name),'reason':'unicode collision'}); continue
+        if is_secret(name): skipped.append({'path':nfc(name),'reason':'secret name'}); continue
+        try:
+            if not f.is_symlink() and f.exists() and f.stat().st_size>MAX_FILE:
+                skipped.append({'path':nfc(name),'reason':'over 50 MB'}); continue
+        except OSError: skipped.append({'path':nfc(name),'reason':'unreadable'}); continue
+        if not f.exists() and not f.is_symlink(): continue  # deleted in the worktree
+        eligible.append(name)
+    # Git clean filters are arbitrary programs and can have side effects. Never run them.
+    if eligible:
+        raw=b'\0'.join(os.fsencode(x) for x in eligible)+b'\0'
+        code,attrs,err=git(path,'check-attr','-z','--stdin','filter',data=raw,timeout=120)
+        if code: raise RuntimeError('filter check failed: '+err)
+        fields=attrs.split(b'\0'); filtered=set()
+        for pos in range(0,len(fields)-2,3):
+            if fields[pos+2] not in (b'unspecified',b'unset'):
+                name=os.fsdecode(fields[pos]); filtered.add(name); skipped.append({'path':nfc(name),'reason':'git clean filter'})
+        eligible=[name for name in eligible if name not in filtered]
+    # Start empty, so excluded tracked files never leak from HEAD into the snapshot tree.
+    with tempfile.TemporaryDirectory(prefix='keeper-index-') as tmp:
+        idx=str(Path(tmp)/'index'); env={'GIT_INDEX_FILE':idx, 'GIT_LITERAL_PATHSPECS':'1', 'GIT_AUTHOR_NAME':'Worktree Keeper','GIT_AUTHOR_EMAIL':'keeper@localhost','GIT_COMMITTER_NAME':'Worktree Keeper','GIT_COMMITTER_EMAIL':'keeper@localhost'}
+        # Preserve the staged state as a parent commit, without changing the live index.
+        live_index=Path(gout(path,'rev-parse','--git-path','index'))
+        if not live_index.is_absolute(): live_index=path/live_index
+        if live_index.exists(): shutil.copyfile(live_index,idx)
+        else:
+            code,_,err=git(path,'read-tree',head,env=env)
+            if code: raise RuntimeError(err)
+        code,staged,err=git(path,'ls-files','--stage','-z',env=env,timeout=120)
+        if code: raise RuntimeError(err)
+        records=[]
+        for row in staged.split(b'\0'):
+            if not row: continue
+            info,raw=row.split(b'\t',1); mode,oid,stage=info.split()
+            if stage!=b'0': raise RuntimeError('unmerged index; snapshot skipped')
+            records.append((os.fsdecode(raw),oid.decode(),mode))
+        code,sizes,err=git(path,'cat-file','--batch-check=%(objectname) %(objectsize)',env=env,data=('\n'.join(r[1] for r in records)+'\n').encode(),timeout=120)
+        if code: raise RuntimeError('staged object size check failed: '+err)
+        size_map={}
+        for line in sizes.splitlines():
+            bits=line.split()
+            if len(bits)!=2 or not bits[1].isdigit(): raise RuntimeError('staged object unavailable')
+            size_map[bits[0].decode()]=int(bits[1])
+        remove=[]; submodules=set()
+        for name,oid,mode in records:
+            reason='secret name' if is_secret(name) else 'unicode collision' if name in collisions else 'over 50 MB' if size_map.get(oid,MAX_FILE+1)>MAX_FILE else None
+            if mode==b'160000': reason='submodule'; submodules.add(name)
+            if reason: remove.append(name); skipped.append({'path':nfc(name),'reason':'staged '+reason})
+        if remove:
+            raw=b'\0'.join(os.fsencode(x) for x in remove)+b'\0'
+            code,_,err=git(path,'update-index','--force-remove','-z','--stdin',env=env,data=raw,timeout=120)
+            if code: raise RuntimeError('staged exclusion failed: '+err)
+        code,stage_tree,err=git(path,'write-tree',env=env)
+        if code: raise RuntimeError(err)
+        code,stage_commit,err=git(path,'commit-tree',stage_tree.strip().decode(),'-p',head,'-m','Worktree keeper staged snapshot',env=env)
+        if code: raise RuntimeError(err)
+        code,_,err=git(path,'read-tree','--empty',env=env)
+        if code: raise RuntimeError(err)
+        # Single NUL-delimited pathspec protects strange filenames and avoids command length limits.
+        eligible=[name for name in eligible if name not in submodules]
+        if eligible:
+            data=b'\0'.join(os.fsencode(x) for x in eligible)+b'\0'
+            code,_,err=git(path,'add','--force','--all','--pathspec-from-file=-','--pathspec-file-nul',env=env,data=data,timeout=300)
+            if code: raise RuntimeError('temporary index add failed: '+err)
+        code,tree,err=git(path,'write-tree',env=env)
+        if code: raise RuntimeError(err)
+        code,commit,err=git(path,'commit-tree',tree.strip().decode(),'-p',stage_commit.strip().decode(),'-m','Worktree keeper snapshot',env=env)
+        if code: raise RuntimeError(err)
+        date=(when or dt.date.today()).strftime('%Y%m%d')
+        ident=hashlib.sha256(os.fsencode(str(path.resolve()))).hexdigest()[:12]
+        ref=f'refs/wip/{ident}/{date}'
+        code,_,err=git(path,'update-ref',ref,commit.strip().decode())
+        if code: raise RuntimeError(err)
+        code,refs,err=git(path,'for-each-ref','--format=%(refname) %(objectname)',f'refs/wip/{ident}/')
+        if code: raise RuntimeError(err)
+        expired_records=sorted(line.split() for line in refs.decode().splitlines())[:-7]
+        expired=[record[0] for record in expired_records]
+        for old,old_object in expired_records:
+            code,_,err=git(path,'update-ref','-d',old,old_object)
+            if code: raise RuntimeError('snapshot saved but old ref prune failed: '+err)
+    return {'path':str(path),'ref':ref,'commit':commit.decode().strip(),'skipped':skipped,'pruned':expired}
+
+def moved_roots():
+    roots=[]
+    try:
+        for line in MOVED.read_text().splitlines():
+            match=re.search(r'\bMOVED\s+(\S+)',line)
+            if match:
+                p=HOME/match.group(1)
+                if p.is_dir() and git(p,'rev-parse','--show-toplevel')[0]==0 and Path(gout(p,'rev-parse','--show-toplevel')).resolve()==p.resolve(): roots.append(p)
+    except OSError: pass
+    return list(dict.fromkeys(roots))
+
+def main(argv=None):
+    ap=argparse.ArgumentParser(prog='keeper'); sub=ap.add_subparsers(dest='cmd',required=True)
+    p=sub.add_parser('new'); p.add_argument('repo'); p.add_argument('task'); p.add_argument('--owner',required=True); p.add_argument('--until',required=True); p.add_argument('--root',type=Path,default=ROOT)
+    p=sub.add_parser('adopt'); p.add_argument('path'); p.add_argument('--owner',required=True); p.add_argument('--task',required=True); p.add_argument('--until',required=True)
+    p=sub.add_parser('check'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--dry-run',action='store_true'); p.add_argument('--notify',action='store_true'); p.add_argument('--close',action='store_true'); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--board',type=Path,default=BOARD)
+    p=sub.add_parser('snapshot'); p.add_argument('paths',nargs='*'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--state-dir',type=Path,default=STATE)
+    a=ap.parse_args(argv)
+    try:
+        if a.cmd=='new': print(new(a.repo,a.task,a.owner,a.until,a.root)); return 0
+        if a.cmd=='adopt': print(adopt(a.path,a.owner,a.task,a.until)); return 0
+        if a.cmd=='check':
+            report=check(a.root)
+            if a.close:
+                config=a.state_dir/'config.json'
+                try: cfg=json.loads(config.read_text())
+                except (OSError,ValueError): cfg={}
+                try: configured_after=dt.date.fromisoformat(cfg.get('auto_close_after','2026-11-20'))
+                except (ValueError,TypeError): configured_after=dt.date.max
+                if a.dry_run or cfg.get('auto_close') is not True or dt.date.today()<max(AUTO_AFTER,configured_after): report['close']='disabled (dry-run, date, or config)'
+                else:
+                    report['closed']=[]
+                    for item in report['items']:
+                        if item['classification']=='A':
+                            ok,why=safe_close(item,a.root); report['closed'].append({'path':item['path'],'closed':ok,'reason':why})
+            if not a.dry_run: write_report(report,a.state_dir,a.board,a.notify)
+            print(json.dumps(report,ensure_ascii=False,indent=2)); return 0 if report['context_complete'] else 2
+        paths=[Path(x) for x in a.paths] if a.paths else inventory(a.root)+moved_roots()
+        if not a.paths:
+            for candidate in list(paths):
+                if candidate.is_symlink(): continue
+                code,out,_=git(candidate,'worktree','list','--porcelain','-z')
+                if code==0 and out.startswith(b'worktree '):
+                    paths.append(Path(os.fsdecode(out.split(b'\0',1)[0][9:])))
+        paths=list(dict.fromkeys(paths))
+        # Broken/shared metadata are excluded to prevent use of the wrong worktree index.
+        paths=[p for p in paths if not p.is_symlink()]
+        counts=collections.Counter(str(metadata(p)) for p in paths if metadata(p))
+        results=[]
+        for path in paths:
+            m=metadata(path)
+            if m and (counts[str(m)]>1 or not m.exists()): results.append({'path':str(path),'error':'shared or broken metadata'}); continue
+            if m:
+                try:
+                    if Path((m/'gitdir').read_text().strip()).resolve() != (path/'.git').resolve():
+                        results.append({'path':str(path),'error':'metadata reverse pointer mismatch'}); continue
+                except OSError:
+                    results.append({'path':str(path),'error':'metadata reverse pointer unavailable'}); continue
+            try: results.append(snapshot(path))
+            except (OSError,RuntimeError,ValueError) as e: results.append({'path':str(path),'error':str(e)})
+        atomic_json(a.state_dir/'snapshot-latest.json',{'timestamp':iso(),'results':results})
+        print(json.dumps(results,ensure_ascii=False,indent=2)); return 1 if any('error' in x for x in results) else 0
+    except (OSError,RuntimeError,ValueError) as e:
+        print(f'keeper: {e}',file=sys.stderr); return 1
+
+if __name__=='__main__': sys.exit(main())

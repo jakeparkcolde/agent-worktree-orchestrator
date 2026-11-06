@@ -229,3 +229,7 @@ Safety changes should include a regression test when possible.
 
 `awo board`, `awo task`, `awo resource`로 작업판·인계·실행 자원을 관리합니다.
 [사용법과 안전 경계](docs/work-lifecycle.md) · [AWO 전용 거점 템플릿](examples/awo-hub/AGENTS.md)
+
+## Studio-wide worktree keeper
+
+The independent [keeper](keeper/README.md) inventories Studio worktrees and primary checkouts across all repositories, including those outside AWO, and prepares dashboard notes and optional Git snapshots. It defaults to reporting; scheduled operation, cleanup and hooks remain subject to the documented gates.

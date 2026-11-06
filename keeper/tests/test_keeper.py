@@ -1,0 +1,122 @@
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+spec=importlib.util.spec_from_file_location('keeper',Path(__file__).resolve().parents[1]/'keeper.py')
+k=importlib.util.module_from_spec(spec); spec.loader.exec_module(k)
+SCRATCH='/private/tmp/worktree-keeper-20261106'
+
+def cmd(*args,cwd=None):
+    env=os.environ.copy(); env.update(GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',GIT_OPTIONAL_LOCKS='0')
+    p=subprocess.run(args,cwd=cwd,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    if p.returncode: raise AssertionError(p.stderr.decode(errors='replace'))
+    return p.stdout
+
+def git(repo,*args): return cmd('git','-C',str(repo),*args)
+
+class KeeperTests(unittest.TestCase):
+    def setUp(self):
+        Path(SCRATCH).mkdir(parents=True,exist_ok=True)
+        self.tmp=tempfile.TemporaryDirectory(dir=SCRATCH); self.base=Path(self.tmp.name)
+        self.repo=self.base/'repo'; self.repo.mkdir(); self.root=self.base/'workspaces'; (self.root/'repo').mkdir(parents=True)
+        cmd('git','init','-q','-b','main',str(self.repo)); git(self.repo,'config','user.name','Test'); git(self.repo,'config','user.email','test@example.invalid')
+        (self.repo/'base.txt').write_text('base'); git(self.repo,'add','base.txt'); git(self.repo,'commit','-qm','base')
+        self.ctx={'users':[],'plists':[],'complete':True}
+        patcher=mock.patch.object(k,'moved_roots',return_value=[]); patcher.start(); self.addCleanup(patcher.stop)
+    def tearDown(self): self.tmp.cleanup()
+    def tree(self,name):
+        p=self.root/'repo'/name; git(self.repo,'worktree','add','-qb','test/'+name,str(p),'main'); return p
+    def test_classification_and_unsafe_structures(self):
+        a=self.tree('a'); b=self.tree('b'); c=self.tree('c'); d=self.tree('d')
+        (b/'new.txt').write_text('new'); (d/'.env').write_text('no print');
+        (self.root/'repo'/'link').symlink_to(a,target_is_directory=True)
+        broken=self.root/'repo'/'broken'; broken.mkdir(); (broken/'.git').write_text('gitdir: /nonexistent/worktree\n')
+        shared=self.tree('original'); duplicate=self.root/'repo'/'duplicate'; duplicate.mkdir(); (duplicate/'.git').write_text((shared/'.git').read_text())
+        self.ctx['users']=[str(c)]
+        result=k.check(self.root,self.ctx); lookup={Path(i['path']).name:i for i in result['items']}
+        self.assertEqual([lookup[x]['classification'] for x in 'abcd'],list('ABCD'))
+        self.assertEqual(lookup['link']['kind'],'symlink'); self.assertEqual(lookup['broken']['kind'],'broken-git')
+        self.assertEqual(lookup['original']['kind'],'shared-metadata'); self.assertEqual(lookup['duplicate']['kind'],'shared-metadata')
+        self.assertTrue(all(p.exists() or p.is_symlink() for p in (a,b,c,d,shared,duplicate,broken)))
+    def test_unmerged_behind_review_and_size(self):
+        p=self.tree('unmerged'); (p/'feature').write_text('feature'); git(p,'add','feature'); git(p,'commit','-qm','feature')
+        (p/'PROGRESS.md').write_text('Antigravity PASS\n'); old=time.time()-90000; os.utime(p/'PROGRESS.md',(old,old))
+        for i in range(21):
+            (self.repo/'base.txt').write_text(str(i)); git(self.repo,'commit','-qam',str(i))
+        real=k.run
+        def fake(args,*a,**kw):
+            if args[0]=='du': return 0,b'21000000\tpath\n',''
+            return real(args,*a,**kw)
+        with mock.patch.object(k,'run',side_effect=fake): item=k.check(self.root,self.ctx)['items'][0]
+        self.assertFalse(item['merged']); self.assertEqual(item['behind'],21); self.assertEqual(item['classification'],'D')
+        self.assertTrue(any('review passed' in x for x in item['flags'])); self.assertTrue(any('behind' in x for x in item['flags']))
+    def test_snapshot_staged_and_working_and_invariants(self):
+        p=self.tree('snap'); (p/'한글.txt').write_text('staged'); git(p,'add','한글.txt'); (p/'한글.txt').write_text('working')
+        (p/'.env').write_text('TOPSECRET'); (p/'big.bin').write_bytes(b'x')
+        with (p/'big.bin').open('r+b') as f: f.truncate(k.MAX_FILE+1)
+        (p/'new.txt').write_text('new')
+        index=Path(k.gout(p,'rev-parse','--absolute-git-dir'))/'index'
+        before=(hashlib.sha256(index.read_bytes()).hexdigest(),git(p,'rev-parse','HEAD'),git(p,'status','--porcelain=v1','-z','--untracked-files=all'),(p/'한글.txt').read_bytes())
+        result=k.snapshot(p); after=(hashlib.sha256(index.read_bytes()).hexdigest(),git(p,'rev-parse','HEAD'),git(p,'status','--porcelain=v1','-z','--untracked-files=all'),(p/'한글.txt').read_bytes())
+        self.assertEqual(before,after); ref=result['ref']; self.assertEqual(git(p,'show',ref+':한글.txt'),b'working'); self.assertEqual(git(p,'show',ref+'^:한글.txt'),b'staged')
+        self.assertEqual(git(p,'show',ref+':new.txt'),b'new')
+        self.assertEqual({x['reason'] for x in result['skipped']},{'secret name','over 50 MB'})
+        names=git(p,'ls-tree','-r','--name-only',ref); self.assertNotIn(b'.env',names); self.assertNotIn(b'big.bin',names)
+        self.assertEqual(k.nfc('한글.txt'),k.nfc('한글.txt'))
+    def test_dry_run_no_write_or_removal(self):
+        p=self.tree('a'); state=self.base/'no-state'; board=self.base/'no-board.md'
+        with mock.patch.object(k,'context',return_value=self.ctx), mock.patch('sys.stdout'):
+            self.assertEqual(k.main(['check','--root',str(self.root),'--state-dir',str(state),'--board',str(board),'--dry-run','--close']),0)
+        self.assertTrue(p.exists()); self.assertFalse(state.exists()); self.assertFalse(board.exists())
+    def test_snapshot_skips_clean_filters(self):
+        p=self.tree('filter'); marker=self.base/'filter-ran'
+        git(p,'config','filter.keepertest.clean','touch '+str(marker))
+        (p/'.gitattributes').write_text('filtered filter=keepertest\n')
+        (p/'filtered').write_text('data'); (p/'safe').write_text('ok')
+        result=k.snapshot(p)
+        self.assertFalse(marker.exists()); self.assertIn('git clean filter',{x['reason'] for x in result['skipped']})
+        self.assertNotIn(b'filtered',git(p,'ls-tree','-r','--name-only',result['ref']))
+    def test_snapshot_tracked_secret_deletion_and_retention(self):
+        import datetime
+        (self.repo/'.env').write_text('secret'); (self.repo/'delete-me').write_text('old')
+        git(self.repo,'add','-f','.env','delete-me'); git(self.repo,'commit','-qm','tracked')
+        p=self.tree('retention'); (p/'delete-me').unlink(); (p/'other').write_text('data')
+        for day in range(1,9): result=k.snapshot(p,datetime.date(2026,11,day))
+        names=git(p,'ls-tree','-r','--name-only',result['ref'])
+        self.assertNotIn(b'.env',names); self.assertNotIn(b'delete-me',names)
+        staged=git(p,'ls-tree','-r','--name-only',result['ref']+'^')
+        self.assertNotIn(b'.env',staged); self.assertIn(b'delete-me',staged)
+        refs=git(p,'for-each-ref','--format=%(refname)','refs/wip/').splitlines()
+        self.assertEqual(len(refs),7); self.assertEqual(len(result['pruned']),1)
+    def test_review_drafts_and_unicode_names(self):
+        episode=self.repo/'projects'/'시즌'/'한글-회차'
+        for i in range(3): (episode/f'review-draft-{i}').mkdir(parents=True)
+        found=k.review_drafts(self.repo)
+        self.assertEqual(found,[(str(episode),3)])
+        self.assertEqual(k.nfc('한글-회차'),k.nfc('한글-회차'))
+    def test_notification_deduplication_and_seven_days(self):
+        p=self.tree('b'); (p/'new').write_text('x')
+        report=k.check(self.root,self.ctx); state=self.base/'state'; board=self.base/'board.md'
+        calls=[]
+        def fake(args,*a,**kw): calls.append(args); return 0,b'', ''
+        with mock.patch.object(k,'run',side_effect=fake):
+            k.write_report(report,state,board,True); k.write_report(report,state,board,True)
+        self.assertEqual(len(calls),1); self.assertIn('## Jake 결정 대기\n- 없음',board.read_text())
+        saved=json.loads((state/'state.json').read_text()); key=k.nfc(str(p))
+        import datetime
+        saved[key]['first_seen']=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=8)).isoformat()
+        (state/'state.json').write_text(json.dumps(saved))
+        k.write_report(k.check(self.root,self.ctx),state,board,False)
+        self.assertIn('변화 없음 8',board.read_text())
+    def test_adopt_metadata(self):
+        p=self.tree('adopt'); result=k.adopt(p,'t87','keeper','2026-11-13')
+        self.assertEqual(json.loads(result.read_text())['owner'],'t87'); self.assertFalse((p/'keeper.json').exists())
+
+if __name__=='__main__': unittest.main()
