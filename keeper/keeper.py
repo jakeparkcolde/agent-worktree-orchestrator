@@ -239,16 +239,17 @@ def write_report(report,state_dir,board,notify=False):
         messages=old.get('messages',{})
         for target in sorted(targets):
             sent=messages.get(target,{})
-            if notify and sent.get('fingerprint')!=fp and sent.get('date')!=today:
-                details=item.get('flags',[])+item.get('reasons',[])
-                if item.get('changes'): details.append(f"미커밋 {item['changes']}건")
-                if item.get('merged') is False: details.append('로컬 main 미병합')
-                if item.get('secret_names'): details.append('비밀 추정 이름 존재')
-                if item.get('large_untracked'): details.append('100MB 초과 미추적 파일 존재')
-                if item.get('plist_refs'): details.append('LaunchAgent 참조 존재')
-                msg='작업 폴더 확인: '+item['path']+' ['+item['classification']+'] '+', '.join(details)
+            details=item.get('flags',[])+item.get('reasons',[])
+            if item.get('changes'): details.append(f"미커밋 {item['changes']}건")
+            if item.get('merged') is False: details.append('로컬 main 미병합')
+            if item.get('secret_names'): details.append('비밀 추정 이름 존재')
+            if item.get('large_untracked'): details.append('100MB 초과 미추적 파일 존재')
+            if item.get('plist_refs'): details.append('LaunchAgent 참조 존재')
+            msg='작업 폴더 확인: '+item['path']+' ['+item['classification']+'] '+', '.join(details)
+            message_hash=hashlib.sha256(msg.encode()).hexdigest()
+            if notify and sent.get('message_hash')!=message_hash and sent.get('date')!=today:
                 code,_,err=run(['hc','send',target,msg],timeout=20)
-                if code==0: messages[target]={'fingerprint':fp,'date':today}
+                if code==0: messages[target]={'message_hash':message_hash,'date':today}
                 else: item.setdefault('notification_errors',[]).append(target+': '+err)
         row['messages']=messages
         current[key]=row

@@ -115,6 +115,20 @@ class KeeperTests(unittest.TestCase):
         (state/'state.json').write_text(json.dumps(saved))
         k.write_report(k.check(self.root,self.ctx),state,board,False)
         self.assertIn('변화 없음 8',board.read_text())
+    def test_safe_close_requires_owner_and_preserves_branch(self):
+        p=self.tree('close'); report=k.check(self.root,self.ctx); item=report['items'][0]
+        with mock.patch.object(k,'check',return_value=report):
+            ok,_=k.safe_close(item,self.root)
+        self.assertFalse(ok); self.assertTrue(p.exists())
+        k.adopt(p,'t87','test','2026-11-13'); report=k.check(self.root,self.ctx); item=report['items'][0]
+        real=k.run
+        def fake(args,*a,**kw):
+            if args[0]=='lsof': return 1,b'',''
+            return real(args,*a,**kw)
+        with mock.patch.object(k,'check',return_value=report), mock.patch.object(k,'run',side_effect=fake):
+            ok,why=k.safe_close(item,self.root)
+        self.assertTrue(ok,why); self.assertFalse(p.exists())
+        self.assertTrue(git(self.repo,'branch','--list','test/close').strip())
     def test_adopt_metadata(self):
         p=self.tree('adopt'); result=k.adopt(p,'t87','keeper','2026-11-13')
         self.assertEqual(json.loads(result.read_text())['owner'],'t87'); self.assertFalse((p/'keeper.json').exists())
