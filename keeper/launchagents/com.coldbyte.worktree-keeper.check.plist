@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>com.coldbyte.worktree-keeper.check</string>
-<key>ProgramArguments</key><array><string>/usr/bin/nice</string><string>-n</string><string>10</string><string>/usr/bin/python3</string><string>/Users/koldeumaegmini/agent-worktree-orchestrator/keeper/keeper.py</string><string>check</string><string>--notify</string><string>--close</string></array>
+<key>ProgramArguments</key><array><string>/usr/bin/nice</string><string>-n</string><string>10</string><string>/usr/bin/python3</string><string>/Users/koldeumaegmini/agent-worktree-orchestrator/keeper/keeper.py</string><string>check</string><string>--close</string></array>
 <key>StartCalendarInterval</key><dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>30</integer></dict>
 <key>EnvironmentVariables</key><dict><key>PATH</key><string>/Users/koldeumaegmini/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
 <key>StandardOutPath</key><string>/Users/koldeumaegmini/.local/state/worktree-keeper/check.log</string>

@@ -5,7 +5,7 @@
 - 2026-11-06 t87 결정: 전용 작업 폴더를 로컬 main에서 만들고 HERDR t1hd의 Codex가 직접 구현한다. AWO의 별도 Orca 터미널 규칙에 대한 명시적 예외다. owner=t87, task=worktree-keeper, until=2026-11-13.
 - `python3 keeper/keeper.py new <primary-repo> <task> --owner t87 --until 2026-11-13`
 - `python3 keeper/keeper.py adopt <worktree-path> --task <task> --owner t87 --until 2026-11-13`
-- `python3 keeper/keeper.py check --dry-run`은 읽기 전용이며 보고·알림·상태 파일도 쓰지 않는다. `check`는 현황판과 JSON/로그를 쓰고 `--notify`는 소유자에게 변한 항목만 전송한다. 7일 무변화 항목만 Jake 절에 표시한다.
+- `python3 keeper/keeper.py check --dry-run`은 읽기 전용이며 보고·알림·상태 파일도 쓰지 않는다. `check`는 현황판을 총괄별로 구분해 쓰고 JSON/로그를 남긴다. 다른 pane에 메시지를 전송하지 않는다. 7일 무변화 항목만 Jake 절에 표시한다.
 - `check --close`도 기본 비활성. 2026-11-20 이후 총괄이 확인한 뒤 `~/.local/state/worktree-keeper/config.json`에 `{"auto_close": true, "auto_close_after": "2026-11-20"}`를 명시해야 시도한다. 소유자 미지정, MOVED 기록이 없어 맥미니 확인이 필요한 저장소, ignored 데이터, 미확인 세션·프로세스, 열린 파일, 손상/공유 메타데이터, 변경, 로컬 main 미병합, plist 참조는 보존하며 분기는 삭제하지 않는다. 실제 작업에 사용하기 전 독립 검수와 실행 경계 재검토가 필요하다.
 - `python3 keeper/keeper.py snapshot [<paths>...]`은 Git refs와 object DB에 기록하며 인덱스·HEAD·작업 파일을 바꾸지 않는다. 지정 경로가 없으면 작업 폴더, 연결된 원본, MOVED 목록, `~/orca/projects/*`, `~/*-studio`, `~/agents`, `~/system-ops`, `~/security-ops`, AWO `projects.yaml`의 유효한 Git 원본을 대상으로 한다. `~/.local/state/worktree-keeper/config.json`의 `extra_repos` 배열에 절대 경로나 `~/` 경로를 추가할 수 있다. MOVED가 없는 저장소는 스튜디오 로컬 사본만 스냅샷하고 닫기는 막으며 `맥미니 확인 필요`로 표시한다. 일별 `refs/wip/<경로해시>/<YYYYMMDD>` 7개를 보존한다. 작업 상태 커밋의 부모에 스테이징 상태 커밋을 두어 둘 다 복원할 수 있다. 50MB 초과·실제 비밀 추정 파일명·유니코드 충돌·서브모듈·clean filter 파일은 생략하고 JSON에 이름/사유를 기록한다. `.env.example` 같은 예시와 비밀 관련 단어가 든 소스 코드는 보관한다. 스냅샷은 백업 장치가 아니라 같은 저장소 안의 보조 보관이다.
 - 파일명 비교는 NFC로 한다. 실제 경로는 원본 철자를 유지하고 정규화 충돌은 생략한다. My Book 백업 및 해시 검증은 이 도구가 수행하지 않는다.

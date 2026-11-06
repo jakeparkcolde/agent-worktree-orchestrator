@@ -32,6 +32,7 @@ KEY_EXTS = {'.pem','.p12','.pfx','.key','.keystore','.jks'}
 DEFAULT_MAIN_CHECKOUTS = (HOME/'agents', HOME/'system-ops', HOME/'security-ops')
 MAX_FILE = 50_000_000
 GB = 1_000_000_000
+OWNER_LABELS = {'t10w':'유통사업부', 't32':'깃밥 총괄', 't1df':'콘텐츠 총괄', 't3k':'단발성 업무', 't2r':'학익 총괄', 't87':'스튜디오 총괄'}
 
 def nfc(value):
     return unicodedata.normalize('NFC', str(value))
@@ -247,62 +248,50 @@ def fingerprint(item):
     obj={k:item.get(k) for k in ('classification','head','changes','change_signature','merged','behind','flags','reasons','secret_names','plist_refs')}
     return hashlib.sha256(json.dumps(obj,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
-def write_report(report,state_dir,board,notify=False):
+def write_report(report,state_dir,board):
     state_file=state_dir/'state.json'
     try: state=json.loads(state_file.read_text())
     except (OSError,ValueError): state={}
-    now=dt.datetime.now(dt.timezone.utc); today=now.date().isoformat(); current={}
+    now=dt.datetime.now(dt.timezone.utc); current={}
+    groups=collections.defaultdict(list); excluded=[]
     for item in report['items']:
-        if item['classification'] not in ('B','D') and not item.get('flags'): continue
-        key=nfc(item['path']); fp=fingerprint(item); old=state.get(key,{})
-        first=old.get('first_seen',now.isoformat()) if old.get('fingerprint')==fp else now.isoformat()
-        try: age=(now-dt.datetime.fromisoformat(first)).total_seconds()/86400
-        except ValueError: age=0; first=now.isoformat()
-        item['unchanged_days']=round(age,1); item['jake_waiting']=age>7
-        row={'fingerprint':fp,'first_seen':first,'last_notified_fingerprint':old.get('last_notified_fingerprint'),'last_notified_date':old.get('last_notified_date')}
+        if item.get('kind')=='symlink':
+            excluded.append(item); continue
+        if item['classification'] in ('B','D') or item.get('flags'):
+            key=nfc(item['path']); fp=fingerprint(item); old=state.get(key,{})
+            first=old.get('first_seen',now.isoformat()) if old.get('fingerprint')==fp else now.isoformat()
+            try: age=(now-dt.datetime.fromisoformat(first)).total_seconds()/86400
+            except (ValueError,TypeError): age=0; first=now.isoformat()
+            item['unchanged_days']=round(age,1); item['jake_waiting']=age>7
+            current[key]={'fingerprint':fp,'first_seen':first}
+        if item['classification']=='C' and not item.get('flags'): continue
         targets={item.get('owner') or 't87'}
-        if any('over 20 GB' in flag for flag in item.get('flags',[])): targets.add('t87')
-        if any('review drafts' in flag for flag in item.get('flags',[])): targets.add('t1df')
-        messages=old.get('messages',{})
-        for target in sorted(targets):
-            sent=messages.get(target,{})
-            details=item.get('flags',[])+item.get('reasons',[])
-            if item.get('changes'): details.append(f"미커밋 {item['changes']}건")
-            if item.get('merged') is False: details.append('로컬 main 미병합')
-            if item.get('secret_names'): details.append('비밀 추정 이름 존재')
-            if item.get('large_untracked'): details.append('100MB 초과 미추적 파일 존재')
-            if item.get('plist_refs'): details.append('LaunchAgent 참조 존재')
-            msg='작업 폴더 확인: '+item['path']+' ['+item['classification']+'] '+', '.join(details)
-            message_hash=hashlib.sha256(msg.encode()).hexdigest()
-            if notify and sent.get('message_hash')!=message_hash and sent.get('date')!=today:
-                code,_,err=run(['hc','send',target,msg],timeout=20)
-                if code==0: messages[target]={'message_hash':message_hash,'date':today}
-                else: item.setdefault('notification_errors',[]).append(target+': '+err)
-        row['messages']=messages
-        current[key]=row
+        if any('over 20 GB' in f for f in item.get('flags',[])): targets.add('t87')
+        if any('review drafts' in f for f in item.get('flags',[])): targets.add('t1df')
+        details=item.get('flags',[])+item.get('reasons',[])
+        if item.get('changes'): details.append(f"미커밋 {item['changes']}건")
+        if item.get('merged') is False: details.append('로컬 main 미병합')
+        if item.get('secret_names'): details.append('비밀 추정 이름 존재')
+        if item.get('large_untracked'): details.append('100MB 초과 미추적 파일 존재')
+        if item.get('plist_refs'): details.append('LaunchAgent 참조 존재')
+        line=f"- **{item['classification']}** `{item['path']}` — "+(', '.join(details) or '확인 필요')
+        for target in targets: groups[target].append(line)
     for alert in report.get('main_review_drafts',[]):
-        key='__draft__:'+nfc(alert['path']); old=state.get(key,{}); fp=str(alert['count'])
-        if notify and old.get('fingerprint')!=fp and old.get('date')!=today:
-            code,_,err=run(['hc','send','t1df',f"내장 review-draft {alert['count']}개: {alert['path']}"],timeout=20)
-            if code==0: old={'fingerprint':fp,'date':today}
-            else: alert['notification_error']=err
-        current[key]=old
+        groups['t1df'].append(f"- 원본 회차 review-draft {alert['count']}개: `{alert['path']}`")
     if report['free_bytes'] is not None and report['free_bytes']<300*GB:
-        disk_key='__internal_disk_low__'; old=state.get(disk_key,{})
-        if notify and not old.get('notified'):
-            code,_,err=run(['hc','send','t87',f"스튜디오 내장 여유 공간 300 GB 미만: {report['free_bytes']/GB:.1f} GB"],timeout=20)
-            if code==0: old['notified']=True
-            else: report['disk_notification_error']=err
-        current[disk_key]=old
+        groups['t87'].append(f"- 스튜디오 내장 여유 공간 300 GB 미만: {report['free_bytes']/GB:.1f} GB")
     counts=collections.Counter(i['classification'] for i in report['items'])
     lines=['# 작업 폴더 현황',f"점검: {report['timestamp']}",'','## Jake 결정 대기']
-    waiting=[i for i in report['items'] if i.get('jake_waiting')]
+    waiting=[i for i in report['items'] if i.get('jake_waiting') and i.get('kind')!='symlink']
     lines += [f"- {i['path']} — {i['classification']}, 변화 없음 {i['unchanged_days']}일" for i in waiting] or ['- 없음']
-    lines += ['', '## 요약', '- '+', '.join(f'{c}: {counts[c]}' for c in 'ABCD'),f"- 내장 여유: {report['free_bytes']/GB:.1f} GB" if report['free_bytes'] is not None else '- 디스크 여유 확인 실패', '', '## 후보와 확인 항목']
-    for alert in report.get('main_review_drafts',[]): lines.append(f"- 원본 회차 review-draft {alert['count']}개: `{alert['path']}`")
-    for i in report['items']:
-        if i['classification']=='C' and not i.get('flags'): continue
-        lines.append(f"- **{i['classification']}** `{i['path']}` — "+', '.join(i.get('flags',[])+i.get('reasons',[])))
+    lines += ['', '## 요약', '- '+', '.join(f'{c}: {counts[c]}' for c in 'ABCD'),f"- 내장 여유: {report['free_bytes']/GB:.1f} GB" if report['free_bytes'] is not None else '- 디스크 여유 확인 실패', '', '## 총괄별 확인']
+    if not groups: lines.append('- 없음')
+    for owner,entries in sorted(groups.items()):
+        title=f"{OWNER_LABELS[owner]} ({owner})" if owner in OWNER_LABELS else owner
+        lines += ['',f'### {title}',*entries]
+    if excluded:
+        lines += ['', '## 자동 처리 제외']
+        lines += [f"- 심볼릭 링크 `{i['path']}`" for i in excluded]
     board.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=board.parent,delete=False) as f:
         f.write('\n'.join(lines)+'\n'); board_temp=f.name
@@ -515,7 +504,7 @@ def main(argv=None):
     ap=argparse.ArgumentParser(prog='keeper'); sub=ap.add_subparsers(dest='cmd',required=True)
     p=sub.add_parser('new'); p.add_argument('repo'); p.add_argument('task'); p.add_argument('--owner',required=True); p.add_argument('--until',required=True); p.add_argument('--root',type=Path,default=ROOT)
     p=sub.add_parser('adopt'); p.add_argument('path'); p.add_argument('--owner',required=True); p.add_argument('--task',required=True); p.add_argument('--until',required=True)
-    p=sub.add_parser('check'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--dry-run',action='store_true'); p.add_argument('--notify',action='store_true'); p.add_argument('--close',action='store_true'); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--board',type=Path,default=BOARD)
+    p=sub.add_parser('check'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--dry-run',action='store_true'); p.add_argument('--close',action='store_true'); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--board',type=Path,default=BOARD)
     p=sub.add_parser('snapshot'); p.add_argument('paths',nargs='*'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--state-dir',type=Path,default=STATE)
     a=ap.parse_args(argv)
     try:
@@ -535,7 +524,7 @@ def main(argv=None):
                     for item in report['items']:
                         if item['classification']=='A':
                             ok,why=safe_close(item,a.root); report['closed'].append({'path':item['path'],'closed':ok,'reason':why})
-            if not a.dry_run: write_report(report,a.state_dir,a.board,a.notify)
+            if not a.dry_run: write_report(report,a.state_dir,a.board)
             print(json.dumps(report,ensure_ascii=False,indent=2)); return 0 if report['context_complete'] else 2
         paths=[Path(x) for x in a.paths] if a.paths else inventory(a.root)+moved_roots()+primary_roots(a.state_dir/'config.json')
         if not a.paths:

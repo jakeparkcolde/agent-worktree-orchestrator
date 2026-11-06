@@ -104,20 +104,28 @@ class KeeperTests(unittest.TestCase):
         found=k.review_drafts(self.repo)
         self.assertEqual(found,[(str(episode),3)])
         self.assertEqual(k.nfc('한글-회차'),k.nfc('한글-회차'))
-    def test_notification_deduplication_and_seven_days(self):
-        p=self.tree('b'); (p/'new').write_text('x')
-        report=k.check(self.root,self.ctx); state=self.base/'state'; board=self.base/'board.md'
-        calls=[]
-        def fake(args,*a,**kw): calls.append(args); return 0,b'', ''
-        with mock.patch.object(k,'run',side_effect=fake):
-            k.write_report(report,state,board,True); k.write_report(report,state,board,True)
-        self.assertEqual(len(calls),1); self.assertIn('## Jake 결정 대기\n- 없음',board.read_text())
+    def test_board_groups_owners_never_sends_and_seven_days(self):
+        p=self.tree('b'); (p/'new').write_text('x'); k.adopt(p,'t10w','test','2026-11-13')
+        link=self.root/'repo'/'link'; link.symlink_to(p,target_is_directory=True)
+        report=k.check(self.root,self.ctx); report['free_bytes']=100*k.GB
+        state=self.base/'state'; board=self.base/'board.md'
+        with mock.patch.object(k,'run',side_effect=AssertionError('report must never launch a process')):
+            k.write_report(report,state,board); k.write_report(report,state,board)
+        content=board.read_text(); self.assertIn('## Jake 결정 대기\n- 없음',content)
+        self.assertIn('### 유통사업부 (t10w)',content); self.assertIn('### 스튜디오 총괄 (t87)',content)
+        self.assertIn('300 GB 미만',content); self.assertIn('## 자동 처리 제외',content)
+        self.assertNotIn(str(link),content.split('## 총괄별 확인')[1].split('## 자동 처리 제외')[0])
         saved=json.loads((state/'state.json').read_text()); key=k.nfc(str(p))
+        self.assertNotIn(k.nfc(str(link)),saved)
         import datetime
         saved[key]['first_seen']=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=8)).isoformat()
         (state/'state.json').write_text(json.dumps(saved))
-        k.write_report(k.check(self.root,self.ctx),state,board,False)
+        k.write_report(k.check(self.root,self.ctx),state,board)
         self.assertIn('변화 없음 8',board.read_text())
+    def test_removed_notify_flag_rejected(self):
+        with mock.patch('sys.stderr'):
+            with self.assertRaises(SystemExit) as exc: k.main(['check','--notify'])
+        self.assertEqual(exc.exception.code,2)
     def test_classify_only_changed_or_branch_only_secrets(self):
         (self.repo/'.env').write_text('already in main'); git(self.repo,'add','-f','.env'); git(self.repo,'commit','-qm','main secret')
         p=self.tree('secret-class'); item=k.check(self.root,self.ctx)['items'][0]
