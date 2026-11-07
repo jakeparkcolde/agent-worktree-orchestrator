@@ -659,14 +659,14 @@ def snapshot(path,when=None):
         date=(when or dt.date.today()).strftime('%Y%m%d')
         ident=hashlib.sha256(os.fsencode(str(path.resolve()))).hexdigest()[:12]
         ref=f'refs/wip/{ident}/{date}'
-        code,_,err=git(path,'update-ref',ref,commit.strip().decode())
+        code,_,err=git(path,'update-ref','--no-deref',ref,commit.strip().decode())
         if code: raise RuntimeError(err)
         code,refs,err=git(path,'for-each-ref','--format=%(refname) %(objectname)',f'refs/wip/{ident}/')
         if code: raise RuntimeError(err)
         expired_records=sorted(line.split() for line in refs.decode().splitlines())[:-7]
         expired=[record[0] for record in expired_records]
         for old,old_object in expired_records:
-            code,_,err=git(path,'update-ref','-d',old,old_object)
+            code,_,err=git(path,'update-ref','--no-deref','-d',old,old_object)
             if code: raise RuntimeError('snapshot saved but old ref prune failed: '+err)
     return {'path':str(path),'ref':ref,'commit':commit.decode().strip(),'skipped':skipped,'pruned':expired}
 

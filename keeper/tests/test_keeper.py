@@ -94,6 +94,14 @@ class KeeperTests(unittest.TestCase):
         result=k.snapshot(p)
         self.assertNotIn(b'ordinary.txt',git(p,'ls-tree','-r','--name-only',result['ref']))
         self.assertNotEqual(subprocess.run(['git','-C',str(p),'cat-file','-e',oid],capture_output=True).returncode,0)
+    def test_snapshot_does_not_follow_symbolic_wip_ref(self):
+        import datetime
+        p=self.tree('symbolic-ref'); head=git(p,'rev-parse','HEAD').strip()
+        git(p,'update-ref','refs/heads/protected',head.decode())
+        ident=hashlib.sha256(os.fsencode(str(p.resolve()))).hexdigest()[:12]
+        ref=f'refs/wip/{ident}/20261107'; git(p,'symbolic-ref',ref,'refs/heads/protected')
+        k.snapshot(p,datetime.date(2026,11,7))
+        self.assertEqual(git(p,'rev-parse','refs/heads/protected').strip(),head)
     def test_remote_refspec_and_mirror_detection(self):
         git(self.repo,'config','remote.origin.push','+refs/*:refs/*')
         git(self.repo,'config','remote.other.mirror','true')
