@@ -5,6 +5,7 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 
 import keeper as k
@@ -105,6 +106,9 @@ def main():
             for ref in repo['refs']:
                 if ref['status']!='retained' or not ref['findings']: continue
                 # The complete finding evidence is durable before the first deletion.
+                if (not ref['ref'].startswith('refs/wip/') or
+                    not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}',ref['commit'])):
+                    ref['status']='delete_failed'; ref['error']='invalid ref or object id'; save(args.report,report); continue
                 code,_,_=k.git(repo['repository'],'update-ref','-d',ref['ref'],ref['commit'])
                 ref['status']='deleted' if code==0 else 'delete_failed'
                 save(args.report,report)

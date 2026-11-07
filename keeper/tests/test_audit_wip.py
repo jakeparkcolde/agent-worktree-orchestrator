@@ -68,4 +68,15 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(git('rev-parse','refs/wip/test'),head)
             self.assertEqual(json.loads(report.read_text())['repositories'][0]['refs'][0]['status'],'delete_failed')
 
+    def test_report_cannot_delete_a_branch(self):
+        with tempfile.TemporaryDirectory(prefix='keeper-audit-branch-') as d:
+            repo=Path(d)/'repo'; repo.mkdir(); report=Path(d)/'report.json'
+            def git(*args): return subprocess.run(['git','-C',str(repo),*args],check=True,capture_output=True).stdout.decode().strip()
+            git('init','-q','-b','main'); git('config','user.name','Test'); git('config','user.email','test@example.invalid')
+            (repo/'safe').write_text('safe'); git('add','safe'); git('commit','-qm','base'); head=git('rev-parse','HEAD')
+            report.write_text(json.dumps({'scan_complete':True,'discovery_errors':[], 'repositories':[{'repository':str(repo),'refs':[{'ref':'refs/heads/main','commit':head,'findings':[{'path':'x','rules':['test']}],'status':'retained'}]}]}))
+            with mock.patch.object(sys,'argv',['audit_wip','--report',str(report),'--apply']), contextlib.redirect_stdout(io.StringIO()): audit_wip.main()
+            self.assertEqual(git('rev-parse','HEAD'),head)
+            self.assertEqual(json.loads(report.read_text())['repositories'][0]['refs'][0]['status'],'delete_failed')
+
 if __name__=='__main__': unittest.main()
