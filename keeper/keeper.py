@@ -450,7 +450,7 @@ def absent_loose_branch(path,symbolic):
         if index==len(parts)-1 or not stat.S_ISDIR(info.st_mode): return False
     return False
 
-def scan_index(path, index):
+def scan_index(path, index, timeout=600):
     """Scan the entire index against an unborn HEAD; retain only path and rule IDs."""
     executable=shutil.which('gitleaks')
     if not executable: raise RuntimeError('secret scan unavailable: gitleaks missing')
@@ -467,7 +467,7 @@ def scan_index(path, index):
         code,out,_=run([executable,'git','--staged','--redact=100','--no-banner',
                         '--log-level=error','--report-format=json','--report-path=-',
                         '--gitleaks-ignore-path',scratch,'--ignore-gitleaks-allow',scratch],
-                       env=env,timeout=600)
+                       env=env,timeout=timeout)
         if code not in (0,1): raise RuntimeError('secret scan unavailable: gitleaks failed')
         try: findings=json.loads(out)
         except (ValueError,TypeError): raise RuntimeError('secret scan unavailable: invalid gitleaks report')

@@ -25,7 +25,7 @@ def repos(root, state):
             result[common]=primary
     return list(result.values()),errors
 
-def scan_ref(repo,ref,sha,cache=None):
+def scan_ref(repo,ref,sha,cache=None,timeout=600):
     if cache is None: cache={}
     finding={}
     with tempfile.TemporaryDirectory(prefix='keeper-ref-index-') as tmp:
@@ -42,7 +42,7 @@ def scan_ref(repo,ref,sha,cache=None):
                 continue
             code,_,_=k.git(repo,'read-tree',rev,env=env,timeout=120)
             if code: raise RuntimeError('cannot read snapshot tree')
-            result=k.scan_index(repo,idx); cache[tree]=result
+            result=k.scan_index(repo,idx,timeout=timeout); cache[tree]=result
             for path,rules in result.items(): finding.setdefault(path,set()).update(rules)
     code,headpaths,_=k.git(repo,'ls-tree','-r','--name-only','-z','HEAD',timeout=120)
     if code:
@@ -57,14 +57,14 @@ def scan_ref(repo,ref,sha,cache=None):
     tracked={os.fsdecode(x) for x in headpaths.split(b'\0') if x}
     return [{'path':p,'rules':sorted(r),'head_tracked':p in tracked} for p,r in sorted(finding.items())]
 
-def scan_repo(repo):
+def scan_repo(repo,timeout=600):
     entry={'repository':str(repo),'refs':[],'remote':k.remote_push_check(repo)}
     code,out,_=k.git(repo,'for-each-ref','--format=%(refname) %(objectname)','refs/wip/',timeout=120)
     if code: entry['error']='cannot list refs'; return entry
     cache={}
     for line in out.decode('utf-8','replace').splitlines():
         ref,sha=line.split(' ',1); item={'ref':ref,'commit':sha,'findings':[],'status':'retained'}
-        try: item['findings']=scan_ref(repo,ref,sha,cache)
+        try: item['findings']=scan_ref(repo,ref,sha,cache,timeout=timeout)
         except (OSError,RuntimeError,ValueError) as e: item['status']='scan_failed'; item['error']=str(e)
         entry['refs'].append(item)
     return entry
@@ -82,19 +82,25 @@ def main():
     parser.add_argument('--apply',action='store_true')
     parser.add_argument('--resume',action='store_true')
     parser.add_argument('--retry-failed',action='store_true')
+    parser.add_argument('--repo',type=Path,help='scan one repository root only')
+    parser.add_argument('--scan-timeout',type=int,default=600,help='seconds per tree (default 600)')
     args=parser.parse_args()
+    if args.scan_timeout<1: raise RuntimeError('scan timeout must be positive')
+    if args.repo and (args.apply or args.resume or args.retry_failed):
+        raise RuntimeError('--repo is only valid for a new inventory')
     if sum((args.apply,args.resume,args.retry_failed))>1:
         raise RuntimeError('choose one operation')
     if args.retry_failed:
         report=json.loads(args.report.read_text())
         if report.get('scan_complete') is not True:
             raise RuntimeError('complete inventory required before retry')
+        report['review_status']='pending'; save(args.report,report)
         for repo in report['repositories']:
             cache={}
             for ref in repo['refs']:
                 if ref['status']!='scan_failed': continue
                 try:
-                    ref['findings']=scan_ref(repo['repository'],ref['ref'],ref['commit'],cache)
+                    ref['findings']=scan_ref(repo['repository'],ref['ref'],ref['commit'],cache,timeout=args.scan_timeout)
                     ref['status']='retained'; ref.pop('error',None)
                 except (OSError,RuntimeError,ValueError) as e: ref['error']=str(e)
                 save(args.report,report)
@@ -102,6 +108,8 @@ def main():
         report=json.loads(args.report.read_text())
         if report.get('scan_complete') is not True:
             raise RuntimeError('complete evidence inventory required before deletion')
+        if report.get('review_status') != 'PASS':
+            raise RuntimeError('Antigravity PASS must be recorded before deletion')
         for repo in report['repositories']:
             for ref in repo['refs']:
                 if ref['status']!='retained' or not ref['findings']: continue
@@ -113,7 +121,13 @@ def main():
                 ref['status']='deleted' if code==0 else 'delete_failed'
                 save(args.report,report)
     else:
-        paths,errors=repos(k.ROOT,k.STATE)
+        if args.repo:
+            if args.repo.is_symlink(): raise RuntimeError('repository symlink rejected')
+            repo=args.repo.resolve()
+            if Path(k.gout(repo,'rev-parse','--show-toplevel')).resolve()!=repo:
+                raise RuntimeError('--repo must be a repository root')
+            paths,errors=[repo],[]
+        else: paths,errors=repos(k.ROOT,k.STATE)
         if args.resume:
             report=json.loads(args.report.read_text())
             known={str(p) for p in paths}
@@ -122,12 +136,13 @@ def main():
                 raise RuntimeError('cannot resume changed or complete inventory')
             paths=[p for p in paths if str(p) not in done]
             report['discovery_errors']=errors
+            report['review_status']='pending'
         else:
             report={'timestamp':k.iso(),'discovery_errors':errors,'repositories':[],
-                    'expected_repositories':len(paths),'scan_complete':False}
+                    'expected_repositories':len(paths),'scan_complete':False,'review_status':'pending'}
         save(args.report,report)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            futures=[pool.submit(scan_repo,path) for path in paths]
+            futures=[pool.submit(scan_repo,path,args.scan_timeout) for path in paths]
             for future in concurrent.futures.as_completed(futures):
                 report['repositories'].append(future.result())
                 save(args.report,report)

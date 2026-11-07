@@ -31,6 +31,7 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(refs['refs/wip/bad']['findings'][0]['path'],'ordinary.txt')
             self.assertFalse(refs['refs/wip/bad']['findings'][0]['head_tracked'])
             self.assertEqual(git('rev-parse','refs/wip/bad'),secret_commit)
+            data['review_status']='PASS'; report.write_text(json.dumps(data))
             with mock.patch.object(sys,'argv',['audit_wip','--report',str(report),'--apply']), contextlib.redirect_stdout(io.StringIO()):
                 audit_wip.main()
             self.assertEqual(git('rev-parse','refs/wip/clean'),head)
@@ -45,6 +46,20 @@ class AuditTests(unittest.TestCase):
             with mock.patch.object(sys,'argv',['audit_wip','--report',str(report),'--apply']):
                 with self.assertRaisesRegex(RuntimeError,'complete evidence'): audit_wip.main()
 
+    def test_pending_review_blocks_deletion(self):
+        with tempfile.TemporaryDirectory(prefix='keeper-audit-pending-') as d:
+            report=Path(d)/'findings.json'
+            report.write_text(json.dumps({'scan_complete':True,'review_status':'pending','repositories':[],'discovery_errors':[]}))
+            with mock.patch.object(sys,'argv',['audit_wip','--report',str(report),'--apply']):
+                with self.assertRaisesRegex(RuntimeError,'Antigravity PASS'): audit_wip.main()
+
+    def test_retry_invalidates_previous_review(self):
+        with tempfile.TemporaryDirectory(prefix='keeper-audit-retry-') as d:
+            report=Path(d)/'findings.json'
+            report.write_text(json.dumps({'scan_complete':True,'review_status':'PASS','repositories':[],'discovery_errors':[]}))
+            with mock.patch.object(sys,'argv',['audit_wip','--report',str(report),'--retry-failed']), contextlib.redirect_stdout(io.StringIO()): audit_wip.main()
+            self.assertEqual(json.loads(report.read_text())['review_status'],'pending')
+
     def test_unborn_head_is_not_an_inspection_failure(self):
         with tempfile.TemporaryDirectory(prefix='keeper-audit-unborn-') as d:
             repo=Path(d)
@@ -55,6 +70,17 @@ class AuditTests(unittest.TestCase):
             sha=git('commit-tree',git('write-tree'),'-m','scratch')
             self.assertEqual(audit_wip.scan_ref(repo,'refs/wip/test',sha),[])
 
+    def test_per_tree_timeout_is_forwarded(self):
+        with tempfile.TemporaryDirectory(prefix='keeper-audit-timeout-') as d:
+            repo=Path(d)
+            def git(*args): return subprocess.run(['git','-C',str(repo),*args],check=True,capture_output=True).stdout.decode().strip()
+            git('init','-q','-b','main'); git('config','user.name','Test'); git('config','user.email','test@example.invalid')
+            (repo/'safe').write_text('safe'); git('add','safe'); git('commit','-qm','base')
+            git('update-ref','refs/wip/test',git('rev-parse','HEAD'))
+            with mock.patch.object(audit_wip,'scan_ref',return_value=[]) as scan:
+                audit_wip.scan_repo(repo,timeout=1800)
+            self.assertEqual(scan.call_args.kwargs['timeout'],1800)
+
     def test_changed_ref_is_not_deleted(self):
         with tempfile.TemporaryDirectory(prefix='keeper-audit-cas-') as d:
             repo=Path(d)/'repo'; repo.mkdir(); report=Path(d)/'report.json'
@@ -63,7 +89,7 @@ class AuditTests(unittest.TestCase):
             (repo/'safe').write_text('safe'); git('add','safe'); git('commit','-qm','base')
             head=git('rev-parse','HEAD'); old=git('commit-tree',git('write-tree'),'-p',head,'-m','older')
             git('update-ref','refs/wip/test',head)
-            report.write_text(json.dumps({'scan_complete':True,'discovery_errors':[], 'repositories':[{'repository':str(repo),'refs':[{'ref':'refs/wip/test','commit':old,'findings':[{'path':'x','rules':['test'],'head_tracked':False}],'status':'retained'}]}]}))
+            report.write_text(json.dumps({'scan_complete':True,'review_status':'PASS','discovery_errors':[], 'repositories':[{'repository':str(repo),'refs':[{'ref':'refs/wip/test','commit':old,'findings':[{'path':'x','rules':['test'],'head_tracked':False}],'status':'retained'}]}]}))
             with mock.patch.object(sys,'argv',['audit_wip','--report',str(report),'--apply']), contextlib.redirect_stdout(io.StringIO()): audit_wip.main()
             self.assertEqual(git('rev-parse','refs/wip/test'),head)
             self.assertEqual(json.loads(report.read_text())['repositories'][0]['refs'][0]['status'],'delete_failed')
@@ -74,7 +100,7 @@ class AuditTests(unittest.TestCase):
             def git(*args): return subprocess.run(['git','-C',str(repo),*args],check=True,capture_output=True).stdout.decode().strip()
             git('init','-q','-b','main'); git('config','user.name','Test'); git('config','user.email','test@example.invalid')
             (repo/'safe').write_text('safe'); git('add','safe'); git('commit','-qm','base'); head=git('rev-parse','HEAD')
-            report.write_text(json.dumps({'scan_complete':True,'discovery_errors':[], 'repositories':[{'repository':str(repo),'refs':[{'ref':'refs/heads/main','commit':head,'findings':[{'path':'x','rules':['test']}],'status':'retained'}]}]}))
+            report.write_text(json.dumps({'scan_complete':True,'review_status':'PASS','discovery_errors':[], 'repositories':[{'repository':str(repo),'refs':[{'ref':'refs/heads/main','commit':head,'findings':[{'path':'x','rules':['test']}],'status':'retained'}]}]}))
             with mock.patch.object(sys,'argv',['audit_wip','--report',str(report),'--apply']), contextlib.redirect_stdout(io.StringIO()): audit_wip.main()
             self.assertEqual(git('rev-parse','HEAD'),head)
             self.assertEqual(json.loads(report.read_text())['repositories'][0]['refs'][0]['status'],'delete_failed')
@@ -86,7 +112,7 @@ class AuditTests(unittest.TestCase):
             git('init','-q','-b','main'); git('config','user.name','Test'); git('config','user.email','test@example.invalid')
             (repo/'safe').write_text('safe'); git('add','safe'); git('commit','-qm','base'); head=git('rev-parse','HEAD')
             git('symbolic-ref','refs/wip/sym','refs/heads/main')
-            report.write_text(json.dumps({'scan_complete':True,'discovery_errors':[], 'repositories':[{'repository':str(repo),'refs':[{'ref':'refs/wip/sym','commit':head,'findings':[{'path':'x','rules':['test']}],'status':'retained'}]}]}))
+            report.write_text(json.dumps({'scan_complete':True,'review_status':'PASS','discovery_errors':[], 'repositories':[{'repository':str(repo),'refs':[{'ref':'refs/wip/sym','commit':head,'findings':[{'path':'x','rules':['test']}],'status':'retained'}]}]}))
             with mock.patch.object(sys,'argv',['audit_wip','--report',str(report),'--apply']), contextlib.redirect_stdout(io.StringIO()): audit_wip.main()
             self.assertEqual(git('rev-parse','refs/heads/main'),head)
 
