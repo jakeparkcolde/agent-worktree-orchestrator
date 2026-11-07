@@ -344,7 +344,10 @@ def safe_close(item, root):
     fresh=check(root); candidate=next((i for i in fresh['items'] if i['path']==item['path']),None)
     if not candidate or candidate['classification']!='A' or not re.fullmatch(r't[0-9a-z]+',candidate.get('owner') or '') or candidate.get('ignored_present') or candidate.get('mini_review_required') or not fresh['context_complete']:
         return False,'safety recheck failed or ignored data exists'
-    p=Path(item['path']); code,out,err=run(['lsof','+D',p],timeout=90)
+    p=Path(item['path']); registration=owner_for(p).get('awo')
+    if registration is not None and (not isinstance(registration,dict) or registration.get('state')!='registered'):
+        return False,'AWO registration incomplete; preserve worktree'
+    code,out,err=run(['lsof','+D',p],timeout=90)
     if code==0 or out: return False,'open files found'
     if code!=1 or err: return False,'lsof failed or incomplete: '+err
     # Locked worktrees and Git refusing removal are preserved, never forced.
@@ -380,6 +383,8 @@ def register_awo_task(path,owner,task):
             existing=matches[0]
             if existing.get('project')!=project or existing.get('state')=='완료':
                 raise RuntimeError('existing AWO task requires review')
+            if existing.get('goal','').strip()!=task.strip():
+                raise RuntimeError('existing AWO task has a different goal')
             verify(primary,existing)
             existing['execution_manager']='herdr'
             existing['keeper_owner']=owner

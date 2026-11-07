@@ -27,6 +27,8 @@ class KeeperTests(unittest.TestCase):
         Path(SCRATCH).mkdir(parents=True,exist_ok=True)
         self.tmp=tempfile.TemporaryDirectory(dir=SCRATCH); self.base=Path(self.tmp.name)
         self.repo=self.base/'repo'; self.repo.mkdir(); self.root=self.base/'workspaces'; (self.root/'repo').mkdir(parents=True)
+        registry=self.base/'empty-projects.yaml'; registry.write_text('projects:\n')
+        envpatch=mock.patch.dict(os.environ,{'AWO_PROJECTS_FILE':str(registry)}); envpatch.start(); self.addCleanup(envpatch.stop)
         cmd('git','init','-q','-b','main',str(self.repo)); git(self.repo,'config','user.name','Test'); git(self.repo,'config','user.email','test@example.invalid')
         (self.repo/'base.txt').write_text('base'); git(self.repo,'add','base.txt'); git(self.repo,'commit','-qm','base')
         self.ctx={'users':[],'plists':[],'complete':True}
@@ -282,7 +284,10 @@ class KeeperTests(unittest.TestCase):
         with mock.patch.object(k,'check',return_value=report):
             ok,_=k.safe_close(item,self.root)
         self.assertFalse(ok); self.assertTrue(p.exists())
-        k.adopt(p,'t87','test','2026-11-13'); report=k.check(self.root,self.ctx); item=report['items'][0]
+        registry=self.base/'projects.yaml'; registry.write_text('projects:\n  sample:\n    path: "'+str(self.repo)+'"\n')
+        with mock.patch.dict(os.environ,{'AWO_PROJECTS_FILE':str(registry)}), mock.patch.object(k,'ROOT',self.root):
+            k.adopt(p,'t87','test','2026-11-13')
+        report=k.check(self.root,self.ctx); item=report['items'][0]
         real=k.run
         def fake(args,*a,**kw):
             if args[0]=='lsof': return 1,b'',''
@@ -291,6 +296,12 @@ class KeeperTests(unittest.TestCase):
             ok,why=k.safe_close(item,self.root)
         self.assertTrue(ok,why); self.assertFalse(p.exists())
         self.assertTrue(git(self.repo,'branch','--list','test/close').strip())
+    def test_incomplete_awo_registration_blocks_keeper_auto_close(self):
+        p=self.tree('registration-error'); k.adopt(p,'t87','test','2026-11-13')
+        self.assertEqual(k.owner_for(p)['awo']['state'],'unregistered')
+        report=k.check(self.root,self.ctx); item=report['items'][0]
+        with mock.patch.object(k,'check',return_value=report): ok,why=k.safe_close(item,self.root)
+        self.assertFalse(ok); self.assertIn('registration incomplete',why); self.assertTrue(p.exists())
     def test_adopt_metadata(self):
         p=self.tree('adopt'); result=k.adopt(p,'t87','keeper','2026-11-13')
         self.assertEqual(json.loads(result.read_text())['owner'],'t87'); self.assertFalse((p/'keeper.json').exists())
@@ -305,6 +316,10 @@ class KeeperTests(unittest.TestCase):
         self.assertEqual(len(tasks),1); self.assertEqual(tasks[0]['id'],keeper['awo']['task_id'])
         self.assertEqual(tasks[0]['path'],str(p)); self.assertEqual(tasks[0]['project'],'sample')
         self.assertEqual(tasks[0]['execution_manager'],'herdr'); self.assertEqual(tasks[0]['keeper_owner'],'t87')
+        with mock.patch.dict(os.environ,{'AWO_PROJECTS_FILE':str(registry)}), mock.patch.object(k,'ROOT',self.root):
+            with self.assertRaisesRegex(RuntimeError,'different goal'): k.adopt(p,'t87','unrelated-goal','2026-11-13')
+        saved=json.loads((self.repo/'.git/awo/tasks.json').read_text())
+        self.assertEqual(len(saved),1); self.assertEqual(saved[0]['goal'],'test-goal')
     def test_new_registers_task_in_awo(self):
         registry=self.base/'projects.yaml'
         registry.write_text('projects:\n  sample:\n    path: "'+str(self.repo)+'"\n    base_ref: "main"\n')
