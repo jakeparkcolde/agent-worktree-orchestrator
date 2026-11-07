@@ -519,7 +519,7 @@ def prescan_worktree(path,names,env,skipped):
         scan_env['GOMAXPROCS']='4'
         code,out,_=run([executable,'dir','--redact=100','--no-banner','--log-level=error',
                         '--report-format=json','--report-path=-','--gitleaks-ignore-path',ignore,
-                        '--ignore-gitleaks-allow',tmp],env=scan_env,timeout=600)
+                        '--ignore-gitleaks-allow','.'],cwd=tmp,env=scan_env,timeout=600)
         if code not in (0,1): raise RuntimeError('secret scan unavailable: worktree scan failed')
         try: findings=json.loads(out)
         except (ValueError,TypeError): raise RuntimeError('secret scan unavailable: invalid worktree report')
@@ -528,7 +528,8 @@ def prescan_worktree(path,names,env,skipped):
             raise RuntimeError('secret scan unavailable: inconsistent worktree report')
         flagged=collections.defaultdict(set)
         for item in findings:
-            try: name=str(Path(item['File']).relative_to(root)); rule=item['RuleID']
+            try:
+                file=Path(item['File']); name=str(file.relative_to(root) if file.is_absolute() else file); rule=item['RuleID']
             except (KeyError,TypeError,ValueError): raise RuntimeError('secret scan unavailable: invalid worktree finding')
             if name not in hashes or not isinstance(rule,str): raise RuntimeError('secret scan unavailable: unmatched worktree finding')
             flagged[name].add(rule)
