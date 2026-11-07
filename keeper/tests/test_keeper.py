@@ -73,6 +73,31 @@ class KeeperTests(unittest.TestCase):
         self.assertEqual({x['reason'] for x in result['skipped']},{'secret name','over 50 MB'})
         names=git(p,'ls-tree','-r','--name-only',ref); self.assertNotIn(b'.env',names); self.assertNotIn(b'big.bin',names)
         self.assertEqual(k.nfc('한글.txt'),k.nfc('한글.txt'))
+    def test_secret_in_either_version_excluded_from_both_trees(self):
+        p=self.tree('secret-content'); f=p/'ordinary.txt'
+        f.write_text('aws_access_key_id = '+'AKIA'+'ABCDEFGHIJKLMNOP'+'\n')
+        git(p,'add','ordinary.txt'); f.write_text('safe working version\n')
+        result=k.snapshot(p); ref=result['ref']
+        for tree in (ref,ref+'^'):
+            self.assertNotIn(b'ordinary.txt',git(p,'ls-tree','-r','--name-only',tree))
+        matches=[s for s in result['skipped'] if s['reason']=='secret scan']
+        self.assertEqual([(x['path'],x['rules']) for x in matches],[('ordinary.txt',['aws-access-token'])])
+    def test_missing_gitleaks_skips_snapshot_without_creating_ref(self):
+        p=self.tree('no-scanner'); (p/'safe').write_text('safe')
+        with mock.patch.object(k.shutil,'which',return_value=None):
+            with self.assertRaisesRegex(RuntimeError,'secret scan unavailable'): k.snapshot(p)
+        self.assertEqual(git(p,'for-each-ref','--format=%(refname)','refs/wip/'),b'')
+    def test_working_secret_not_written_to_git_object_database(self):
+        p=self.tree('working-secret'); value='aws_access_key_id = '+'AKIA'+'ABCDEFGHIJKLMNOP'+'\n'
+        (p/'ordinary.txt').write_text(value)
+        oid=subprocess.run(['git','-C',str(p),'hash-object','--stdin'],input=value.encode(),capture_output=True,check=True).stdout.strip()
+        result=k.snapshot(p)
+        self.assertNotIn(b'ordinary.txt',git(p,'ls-tree','-r','--name-only',result['ref']))
+        self.assertNotEqual(subprocess.run(['git','-C',str(p),'cat-file','-e',oid],capture_output=True).returncode,0)
+    def test_remote_refspec_and_mirror_detection(self):
+        git(self.repo,'config','remote.origin.push','+refs/*:refs/*')
+        git(self.repo,'config','remote.other.mirror','true')
+        self.assertEqual({i['kind'] for i in k.remote_push_check(self.repo)['issues']},{'wip push refspec','mirror'})
     def test_dry_run_no_write_or_removal(self):
         p=self.tree('a'); state=self.base/'no-state'; board=self.base/'no-board.md'
         with mock.patch.object(k,'context',return_value=self.ctx), mock.patch('sys.stdout'):
@@ -136,7 +161,7 @@ class KeeperTests(unittest.TestCase):
         self.assertNotIn('.env',item['secret_names'])
     def test_snapshot_source_and_secret_filenames(self):
         p=self.tree('source-names')
-        contents={'src/auth/reset-password/token.ts':'code', 'src/secret/settings.py':'source', '.env.example':'example', '.env.local.example':'example', 'service-secret.json':'secret', '.env':'secret', '.env.local':'secret', 'private.key':'secret'}
+        contents={'src/auth/reset-password/token.ts':'code', 'src/secret/settings.py':'source', '.env.example':'example', '.env.local.example':'example', 'service-secret.json':'secret', 'auth-session.json':'secret', '.env':'secret', '.env.local':'secret', 'private.key':'secret'}
         for name,value in contents.items():
             f=p/name; f.parent.mkdir(parents=True,exist_ok=True); f.write_text(value)
         git(p,'add','-f','--all'); result=k.snapshot(p); ref=result['ref']
@@ -144,7 +169,7 @@ class KeeperTests(unittest.TestCase):
             self.assertEqual(git(p,'show',ref+':'+name).decode(),contents[name])
             self.assertEqual(git(p,'show',ref+'^:'+name).decode(),contents[name])
         tree=git(p,'ls-tree','-r','--name-only',ref+'^').decode().splitlines()
-        for name in ('service-secret.json','.env','.env.local','private.key'): self.assertNotIn(name,tree)
+        for name in ('service-secret.json','auth-session.json','.env','.env.local','private.key'): self.assertNotIn(name,tree)
     def test_snapshot_unborn_head_preserves_branch_and_index(self):
         p=self.base/'unborn'; p.mkdir(); cmd('git','init','-q','-b','main',str(p))
         (p/'한글.txt').write_text('working'); (p/'.env').write_text('secret')

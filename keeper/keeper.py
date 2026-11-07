@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime as dt
+import fnmatch
 import hashlib
 import json
 import os
@@ -242,7 +243,28 @@ def check(root,ctx=None,main_paths=None):
         for episode,count in review_drafts(primary): main_alerts.append({'path':episode,'count':count})
     try: free=shutil.disk_usage(root if root.exists() else HOME).free
     except OSError: free=None
-    return {'timestamp':iso(),'root':str(root),'items':items,'free_bytes':free,'context_complete':ctx['complete'],'main_review_drafts':main_alerts}
+    remote_paths=primaries+[p for p in paths if not p.is_symlink() and metadata(p)]
+    remote_checks=[remote_push_check(p) for p in dict.fromkeys(remote_paths)]
+    return {'timestamp':iso(),'root':str(root),'items':items,'free_bytes':free,'context_complete':ctx['complete'],'main_review_drafts':main_alerts,'remote_push_checks':remote_checks}
+
+def remote_push_check(path):
+    # Never retain or print URLs or refspec contents, which can contain credentials.
+    code,out,_=git(path,'config','--get-regexp',r'^remote\..*\.(push|mirror)$')
+    if code==1: return {'path':str(path),'issues':[]}
+    if code: return {'path':str(path),'error':'remote config unavailable'}
+    issues=[]
+    for line in out.decode('utf-8','replace').splitlines():
+        key,_,value=line.partition(' ')
+        remote=key[len('remote.'):].rsplit('.',1)[0]
+        if key.endswith('.mirror'):
+            if value.strip().lower() not in ('false','no','off','0'): issues.append({'remote':remote,'kind':'mirror'})
+        elif key.endswith('.push'):
+            spec=value.strip().lstrip('+'); src,_,dst=spec.partition(':')
+            if (src.startswith('refs/wip') or dst.startswith('refs/wip') or
+                (src and ('*' in src or '?' in src) and
+                 (src.startswith('refs/') or src.startswith('*') or fnmatch.fnmatchcase('refs/wip/keeper/example',src)))):
+                issues.append({'remote':remote,'kind':'wip push refspec'})
+    return {'path':str(path),'issues':issues}
 
 def fingerprint(item):
     # Exclude timestamps and disk size jitter; a new HEAD/status/condition restarts the 7-day clock.
@@ -293,6 +315,23 @@ def write_report(report,state_dir,board):
     if excluded:
         lines += ['', '## 자동 처리 제외']
         lines += [f"- 심볼릭 링크 `{i['path']}`" for i in excluded]
+    lines += ['', '## 스냅샷 비밀 검사']
+    try:
+        snapshots=json.loads((state_dir/'snapshot-latest.json').read_text())
+        lines.append(f"- 최근 실행: {snapshots.get('timestamp','확인 불가')}")
+        for item in snapshots.get('results',[]):
+            if 'error' in item: lines.append(f"- `{item['path']}`: 스냅샷 실패 — {item['error']}")
+            else:
+                for skipped in item.get('skipped',[]):
+                    if skipped.get('reason')=='secret scan':
+                        lines.append(f"- `{item['path']}` / `{skipped['path']}`: {', '.join(skipped['rules'])}")
+    except (OSError,ValueError,TypeError): lines.append('- 검사 결과 없음')
+    lines += ['', '## 원격 스냅샷 전송 설정']
+    remote_issues=[(r,i) for r in report.get('remote_push_checks',[]) for i in r.get('issues',[])]
+    remote_errors=[r for r in report.get('remote_push_checks',[]) if r.get('error')]
+    if not remote_issues and not remote_errors: lines.append('- refs/wip 전송 refspec 또는 mirror 설정 발견 없음')
+    for result,issue in remote_issues: lines.append(f"- `{result['path']}` / `{issue['remote']}`: {issue['kind']}")
+    for result in remote_errors: lines.append(f"- `{result['path']}`: 원격 설정 검사 실패")
     board.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=board.parent,delete=False) as f:
         f.write('\n'.join(lines)+'\n'); board_temp=f.name
@@ -348,6 +387,7 @@ def is_secret(path):
     if name.startswith('.env'):
         return not re.search(r'(?:^|[._-])(example|sample|template)(?:$|[._-])',name)
     if name in ('.netrc','.npmrc','.pypirc','.htpasswd') or re.match(r'^id_(rsa|dsa|ecdsa|ed25519)(?:\.|$)',name): return True
+    if name.startswith('auth') and name.endswith('.json'): return True
     suffix=Path(name).suffix
     if suffix in KEY_EXTS: return True
     return suffix not in SOURCE_EXTS and suffix in DATA_EXTS and bool(SECRET_WORDS.search(name))
@@ -409,6 +449,104 @@ def absent_loose_branch(path,symbolic):
         except OSError: return False
         if index==len(parts)-1 or not stat.S_ISDIR(info.st_mode): return False
     return False
+
+def scan_index(path, index):
+    """Scan the entire index against an unborn HEAD; retain only path and rule IDs."""
+    executable=shutil.which('gitleaks')
+    if not executable: raise RuntimeError('secret scan unavailable: gitleaks missing')
+    common=Path(gout(path,'rev-parse','--path-format=absolute','--git-common-dir'))
+    with tempfile.TemporaryDirectory(prefix='keeper-scan-') as scratch:
+        code,_,_=run(['git','init','-q',scratch])
+        if code: raise RuntimeError('secret scan unavailable: scratch git init failed')
+        env=os.environ.copy()
+        for key in ('GITLEAKS_CONFIG','GITLEAKS_CONFIG_TOML','GIT_CONFIG','GIT_CONFIG_COUNT','GIT_COMMON_DIR'):
+            env.pop(key,None)
+        env.update(GIT_DIR=str(Path(scratch)/'.git'),GIT_WORK_TREE=scratch,
+                   GIT_INDEX_FILE=str(index),GIT_ALTERNATE_OBJECT_DIRECTORIES=str(common/'objects'),
+                   GIT_CONFIG_GLOBAL=os.devnull,GIT_CONFIG_NOSYSTEM='1',GIT_OPTIONAL_LOCKS='0',GOMAXPROCS='4')
+        code,out,_=run([executable,'git','--staged','--redact=100','--no-banner',
+                        '--log-level=error','--report-format=json','--report-path=-',
+                        '--gitleaks-ignore-path',scratch,'--ignore-gitleaks-allow',scratch],
+                       env=env,timeout=600)
+        if code not in (0,1): raise RuntimeError('secret scan unavailable: gitleaks failed')
+        try: findings=json.loads(out)
+        except (ValueError,TypeError): raise RuntimeError('secret scan unavailable: invalid gitleaks report')
+        if findings is None: findings=[]
+        if not isinstance(findings,list) or (code==1 and not findings) or (code==0 and findings):
+            raise RuntimeError('secret scan unavailable: inconsistent gitleaks report')
+        result=collections.defaultdict(set)
+        code,index_names,_=git(path,'ls-files','-z',env={'GIT_INDEX_FILE':str(index)},timeout=120)
+        if code: raise RuntimeError('secret scan unavailable: cannot validate paths')
+        valid_names={os.fsdecode(x) for x in index_names.split(b'\0') if x}
+        for item in findings:
+            if not isinstance(item,dict) or not isinstance(item.get('File'),str) or not isinstance(item.get('RuleID'),str):
+                raise RuntimeError('secret scan unavailable: malformed finding')
+            if item['File'] not in valid_names:
+                raise RuntimeError('secret scan unavailable: unmatched finding path')
+            result[item['File']].add(item['RuleID'])
+        return {name:sorted(rules) for name,rules in result.items()}
+
+def remove_index_paths(path,env,names):
+    if not names: return
+    raw=b'\0'.join(os.fsencode(x) for x in names)+b'\0'
+    code,_,_=git(path,'update-index','--force-remove','-z','--stdin',env=env,data=raw,timeout=120)
+    if code: raise RuntimeError('secret scan exclusion failed')
+
+def prescan_worktree(path,names,env,skipped):
+    """Scan hard-linked regular files before writing their safe contents as Git blobs."""
+    executable=shutil.which('gitleaks')
+    if not executable: raise RuntimeError('secret scan unavailable: gitleaks missing')
+    with tempfile.TemporaryDirectory(prefix='keeper-prescan-') as tmp, tempfile.TemporaryDirectory(prefix='keeper-ignore-') as ignore:
+        root=Path(tmp); hashes={}; modes={}
+        for name in names:
+            if name == '.gitleaks.toml':
+                skipped.append({'path':name,'reason':'scanner configuration'}); continue
+            src=path/name
+            try:
+                info=src.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    skipped.append({'path':nfc(name),'reason':'non-regular working file'}); continue
+                dest=root/name; dest.parent.mkdir(parents=True,exist_ok=True)
+                os.link(src,dest,follow_symlinks=False)
+                linked=dest.lstat()
+                if not stat.S_ISREG(linked.st_mode) or (linked.st_dev,linked.st_ino)!=(info.st_dev,info.st_ino):
+                    raise RuntimeError('secret scan unavailable: working file changed')
+                with dest.open('rb') as f: hashes[name]=hashlib.file_digest(f,'sha256').digest() if hasattr(hashlib,'file_digest') else hashlib.sha256(f.read()).digest()
+                modes[name]=info.st_mode
+            except OSError: raise RuntimeError('secret scan unavailable: cannot safely link working file')
+        scan_env=os.environ.copy()
+        for key in ('GITLEAKS_CONFIG','GITLEAKS_CONFIG_TOML'): scan_env.pop(key,None)
+        scan_env['GOMAXPROCS']='4'
+        code,out,_=run([executable,'dir','--redact=100','--no-banner','--log-level=error',
+                        '--report-format=json','--report-path=-','--gitleaks-ignore-path',ignore,
+                        '--ignore-gitleaks-allow',tmp],env=scan_env,timeout=600)
+        if code not in (0,1): raise RuntimeError('secret scan unavailable: worktree scan failed')
+        try: findings=json.loads(out)
+        except (ValueError,TypeError): raise RuntimeError('secret scan unavailable: invalid worktree report')
+        if findings is None: findings=[]
+        if not isinstance(findings,list) or (code==1 and not findings) or (code==0 and findings):
+            raise RuntimeError('secret scan unavailable: inconsistent worktree report')
+        flagged=collections.defaultdict(set)
+        for item in findings:
+            try: name=str(Path(item['File']).relative_to(root)); rule=item['RuleID']
+            except (KeyError,TypeError,ValueError): raise RuntimeError('secret scan unavailable: invalid worktree finding')
+            if name not in hashes or not isinstance(rule,str): raise RuntimeError('secret scan unavailable: unmatched worktree finding')
+            flagged[name].add(rule)
+        # Build from the same bytes whose digest was checked around the scan, not a later git add.
+        records=[]
+        for name in hashes:
+            if name in flagged: continue
+            try: content=(root/name).read_bytes()
+            except OSError: raise RuntimeError('secret scan unavailable: working file changed')
+            if hashlib.sha256(content).digest()!=hashes[name]: raise RuntimeError('secret scan unavailable: working file changed')
+            code,oid,_=git(path,'hash-object','-w','--stdin',env=env,data=content,timeout=120)
+            if code: raise RuntimeError('cannot write checked object')
+            mode='100755' if modes[name]&0o111 else '100644'
+            records.append(mode.encode()+b' '+oid.strip()+b'\t'+os.fsencode(name)+b'\0')
+        if records:
+            code,_,_=git(path,'update-index','-z','--index-info',env=env,data=b''.join(records),timeout=120)
+            if code: raise RuntimeError('cannot stage checked objects')
+        return {name:sorted(rules) for name,rules in flagged.items()}
 
 def snapshot(path,when=None):
     path=Path(path)
@@ -488,20 +626,32 @@ def snapshot(path,when=None):
             raw=b'\0'.join(os.fsencode(x) for x in remove)+b'\0'
             code,_,err=git(path,'update-index','--force-remove','-z','--stdin',env=env,data=raw,timeout=120)
             if code: raise RuntimeError('staged exclusion failed: '+err)
+        stage_findings=scan_index(path,idx)
+        remove_index_paths(path,env,stage_findings)
         code,stage_tree,err=git(path,'write-tree',env=env)
-        if code: raise RuntimeError(err)
-        parents=['-p',head] if head else []
-        code,stage_commit,err=git(path,'commit-tree',stage_tree.strip().decode(),*parents,'-m','Worktree keeper staged snapshot',env=env)
         if code: raise RuntimeError(err)
         code,_,err=git(path,'read-tree','--empty',env=env)
         if code: raise RuntimeError(err)
         # Single NUL-delimited pathspec protects strange filenames and avoids command length limits.
         eligible=[name for name in eligible if name not in submodules]
-        if eligible:
-            data=b'\0'.join(os.fsencode(x) for x in eligible)+b'\0'
-            code,_,err=git(path,'add','--force','--all','--pathspec-from-file=-','--pathspec-file-nul',env=env,data=data,timeout=300)
-            if code: raise RuntimeError('temporary index add failed: '+err)
+        work_findings=prescan_worktree(path,eligible,env,skipped)
+        indexed_findings=scan_index(path,idx)
+        findings=collections.defaultdict(set)
+        for matches in (stage_findings,work_findings,indexed_findings):
+            for name,rules in matches.items(): findings[name].update(rules)
+        remove_index_paths(path,env,findings)
         code,tree,err=git(path,'write-tree',env=env)
+        if code: raise RuntimeError(err)
+        # A leak in either version excludes that path from both snapshot trees.
+        code,_,err=git(path,'read-tree',stage_tree.strip().decode(),env=env)
+        if code: raise RuntimeError(err)
+        remove_index_paths(path,env,findings)
+        code,stage_tree,err=git(path,'write-tree',env=env)
+        if code: raise RuntimeError(err)
+        for name,rules in sorted(findings.items()):
+            skipped.append({'path':name,'reason':'secret scan','rules':sorted(rules)})
+        parents=['-p',head] if head else []
+        code,stage_commit,err=git(path,'commit-tree',stage_tree.strip().decode(),*parents,'-m','Worktree keeper staged snapshot',env=env)
         if code: raise RuntimeError(err)
         code,commit,err=git(path,'commit-tree',tree.strip().decode(),'-p',stage_commit.strip().decode(),'-m','Worktree keeper snapshot',env=env)
         if code: raise RuntimeError(err)
