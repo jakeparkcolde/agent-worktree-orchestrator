@@ -657,7 +657,7 @@ def plan_bulk(path, eligible, tracked, patterns, skipped):
     for group,names in remaining.items():
         if names and group not in names and (len(names)>MAX_FOLDER_FILES or sum(sizes[n] for n in names)>MAX_FOLDER_BYTES): skip_group(group,names)
     total=sum(sizes[n] for n in eligible if n not in removed and n not in tracked)
-    for group,names in sorted(remaining.items(),key=lambda item:(-sum(sizes[n] for n in item[1]),item[0])):
+    for group,names in sorted(remaining.items(),key=lambda item:(item[0] in item[1],-sum(sizes[n] for n in item[1]),item[0])):
         names=[n for n in names if n not in removed]
         if total<=MAX_SNAPSHOT_BYTES: break
         if names:

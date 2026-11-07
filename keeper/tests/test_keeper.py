@@ -107,6 +107,11 @@ class KeeperTests(unittest.TestCase):
         self.assertEqual(names,['base.txt'])
         self.assertEqual(git(p,'show',result['ref']+':base.txt'),b'changed')
         self.assertEqual({s['reason'] for s in result['skipped']},{'large data folder','excluded by config'})
+    def test_budget_skips_folders_before_root_files(self):
+        p=self.tree('budget-order'); (p/'folder').mkdir(); (p/'folder'/'small').write_text('1234'); (p/'large').write_text('12345678')
+        with mock.patch.object(k,'MAX_SNAPSHOT_BYTES',8): result=k.snapshot(p,dry_run=True)
+        self.assertIn('large',{entry['path'] for entry in result['eligible']})
+        self.assertEqual([(entry['path'],entry['reason']) for entry in result['skipped']],[('folder','large data folder')])
     def test_snapshot_dry_run_does_not_write_objects_refs_or_index(self):
         p=self.tree('snapshot-dry'); (p/'new').write_text('content')
         common=Path(k.gout(p,'rev-parse','--path-format=absolute','--git-common-dir'))
