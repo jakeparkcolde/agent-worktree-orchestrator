@@ -109,7 +109,7 @@ def main():
                 if (not ref['ref'].startswith('refs/wip/') or
                     not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}',ref['commit'])):
                     ref['status']='delete_failed'; ref['error']='invalid ref or object id'; save(args.report,report); continue
-                code,_,_=k.git(repo['repository'],'update-ref','--no-deref','-d',ref['ref'],ref['commit'])
+                code,_,_=k.git(repo['repository'],'-c','core.hooksPath=/dev/null','update-ref','--no-deref','-d',ref['ref'],ref['commit'])
                 ref['status']='deleted' if code==0 else 'delete_failed'
                 save(args.report,report)
     else:
