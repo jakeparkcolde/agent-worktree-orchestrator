@@ -55,4 +55,17 @@ class AuditTests(unittest.TestCase):
             sha=git('commit-tree',git('write-tree'),'-m','scratch')
             self.assertEqual(audit_wip.scan_ref(repo,'refs/wip/test',sha),[])
 
+    def test_changed_ref_is_not_deleted(self):
+        with tempfile.TemporaryDirectory(prefix='keeper-audit-cas-') as d:
+            repo=Path(d)/'repo'; repo.mkdir(); report=Path(d)/'report.json'
+            def git(*args): return subprocess.run(['git','-C',str(repo),*args],check=True,capture_output=True).stdout.decode().strip()
+            git('init','-q','-b','main'); git('config','user.name','Test'); git('config','user.email','test@example.invalid')
+            (repo/'safe').write_text('safe'); git('add','safe'); git('commit','-qm','base')
+            head=git('rev-parse','HEAD'); old=git('commit-tree',git('write-tree'),'-p',head,'-m','older')
+            git('update-ref','refs/wip/test',head)
+            report.write_text(json.dumps({'scan_complete':True,'discovery_errors':[], 'repositories':[{'repository':str(repo),'refs':[{'ref':'refs/wip/test','commit':old,'findings':[{'path':'x','rules':['test'],'head_tracked':False}],'status':'retained'}]}]}))
+            with mock.patch.object(sys,'argv',['audit_wip','--report',str(report),'--apply']), contextlib.redirect_stdout(io.StringIO()): audit_wip.main()
+            self.assertEqual(git('rev-parse','refs/wip/test'),head)
+            self.assertEqual(json.loads(report.read_text())['repositories'][0]['refs'][0]['status'],'delete_failed')
+
 if __name__=='__main__': unittest.main()
