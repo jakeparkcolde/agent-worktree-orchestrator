@@ -62,10 +62,60 @@ def session_snapshot():
         return {'state': 'unknown', 'terminals': [], 'reason': '세션 조회 실패/불완전: 실행 여부를 확인하세요.'}
 
 
+def herdr_session_snapshot():
+    """Inspect every live local Herdr terminal; unknown or racing state blocks cleanup."""
+    try:
+        raw=subprocess.run(['hc','ls','--json'],capture_output=True,text=True,timeout=30,check=True)
+        listing=json.loads(raw.stdout)
+        if not isinstance(listing,dict): raise RuntimeError('invalid Herdr terminal list')
+        rows=listing.get('terminals')
+        if not isinstance(rows,list) or any(not isinstance(x,dict) or not isinstance(x.get('address'),str)
+                                             or x.get('state') not in ('live','finished') for x in rows):
+            raise RuntimeError('incomplete Herdr terminal list')
+        local=[x for x in rows if x['state']=='live' and '/' not in x['address']]
+        if len({x['address'] for x in local})!=len(local): raise RuntimeError('duplicate Herdr terminal')
+        terminals=[]
+        for item in local:
+            address=item['address']
+            if not re.fullmatch(r't[0-9a-z]+',address): raise RuntimeError('invalid local terminal')
+            response=subprocess.run(['hc','get',address],capture_output=True,text=True,timeout=15,check=True)
+            detail=json.loads(response.stdout)
+            if not isinstance(detail,dict): raise RuntimeError('invalid Herdr terminal detail')
+            foreground=detail.get('foreground')
+            if (detail.get('address')!=address or detail.get('state')!='live' or
+                not isinstance(detail.get('cwd'),str) or not Path(detail['cwd']).is_absolute() or
+                not isinstance(foreground,dict) or not isinstance(foreground.get('cwd'),str) or
+                not Path(foreground['cwd']).is_absolute()):
+                raise RuntimeError('Herdr terminal changed or cwd unavailable')
+            for kind,cwd in (('launch',detail['cwd']),('foreground',foreground['cwd'])):
+                terminals.append({'handle':f'herdr:{address}:{kind}','worktreePath':cwd,
+                                  'agentIdentity':item.get('agent'),'connected':True,'branch':None})
+        second=subprocess.run(['hc','ls','--json'],capture_output=True,text=True,timeout=30,check=True)
+        later_listing=json.loads(second.stdout)
+        if not isinstance(later_listing,dict): raise RuntimeError('invalid Herdr terminal list')
+        later=later_listing.get('terminals')
+        if (not isinstance(later,list) or any(not isinstance(x,dict) or not isinstance(x.get('address'),str)
+                                              or x.get('state') not in ('live','finished') for x in later) or
+            {x['address'] for x in later if x['state']=='live' and '/' not in x['address']} != {x['address'] for x in local}):
+            raise RuntimeError('Herdr terminal list changed during inspection')
+        return {'state':'known','terminals':terminals}
+    except (OSError,ValueError,TypeError,RuntimeError,subprocess.SubprocessError):
+        return {'state':'unknown','terminals':[],'reason':'Herdr session listing unavailable or incomplete'}
+
+def task_session_snapshot(task,orca_snapshot=None):
+    orca_snapshot=orca_snapshot if orca_snapshot is not None else session_snapshot()
+    if task.get('execution_manager')!='herdr': return orca_snapshot
+    herdr=herdr_session_snapshot()
+    if (orca_snapshot.get('state')!='known' or herdr.get('state')!='known' or
+        not isinstance(orca_snapshot.get('terminals'),list) or not isinstance(herdr.get('terminals'),list)):
+        return {'state':'unknown','terminals':[],'reason':'Orca or Herdr session inspection incomplete'}
+    return {'state':'known','terminals':orca_snapshot['terminals']+herdr['terminals']}
+
 def sessions_at(snapshot, path):
     if snapshot['state'] != 'known':
         return {'state': 'unknown', 'terminals': []}
-    rows = [r for r in snapshot['terminals'] if str(Path(r['worktreePath']).resolve()) == path]
+    root=Path(path).resolve()
+    rows = [r for r in snapshot['terminals'] if Path(r['worktreePath']).resolve()==root or root in Path(r['worktreePath']).resolve().parents]
     return {'state': 'present' if rows else 'absent',
             'terminals': [{k: r.get(k) for k in ('handle', 'agentIdentity', 'connected', 'branch')} for r in rows]}
 

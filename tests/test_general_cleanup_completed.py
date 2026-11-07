@@ -40,6 +40,32 @@ class GeneralCleanupTests(unittest.TestCase):
         self.assertEqual(data['worktrees'][0]['removal_base'], 'refs/heads/main')
         self.assertEqual(data['worktrees'][0]['classification'], 'SAFE_CLEANUP')
 
+    def test_main_tracked_assets_do_not_block_completed_cleanup(self):
+        for name in ('docs/assets/awo-mark.svg','logs/.gitkeep'):
+            file=self.path/name; file.parent.mkdir(parents=True,exist_ok=True); file.write_text('tracked fixture')
+        self.f.run_cmd('git','-C',str(self.path),'add','docs/assets/awo-mark.svg','logs/.gitkeep')
+        self.f.run_cmd('git','-C',str(self.path),'commit','-m','tracked assets')
+        self.f.git('merge','--ff-only','existing')
+        self.f.finish(self.case.task,'--apply','--validate','true')
+        code,data=self.cleanup('--worktree',str(self.path),'--apply','--reviewed-cleanup','--processes-checked')
+        self.assertEqual(code,0,data); self.assertFalse(self.path.exists())
+        self.assertTrue((self.f.repo/'docs/assets/awo-mark.svg').exists())
+        self.assertTrue((self.f.repo/'logs/.gitkeep').exists())
+
+    def test_herdr_task_requires_absent_herdr_and_orca_sessions(self):
+        file=self.f.repo/'.git/awo/tasks.json'; tasks=json.loads(file.read_text())
+        tasks[0]['execution_manager']='herdr'; file.write_text(json.dumps(tasks))
+        active={'state':'known','terminals':[{'worktreePath':str(self.path/'subdir'),'handle':'herdr:t1:foreground','connected':True}]}
+        with patch.object(fixtures.life,'herdr_session_snapshot',return_value=active):
+            code,_=self.cleanup('--worktree',str(self.path),'--apply','--reviewed-cleanup','--processes-checked')
+        self.assertEqual(code,1); self.assertTrue(self.path.exists())
+        with patch.object(fixtures.life,'herdr_session_snapshot',return_value={'state':'unknown','terminals':[]}):
+            code,_=self.cleanup('--worktree',str(self.path),'--apply','--reviewed-cleanup','--processes-checked')
+        self.assertEqual(code,1); self.assertTrue(self.path.exists())
+        with patch.object(fixtures.life,'herdr_session_snapshot',return_value={'state':'known','terminals':[]}):
+            code,data=self.cleanup('--worktree',str(self.path),'--apply','--reviewed-cleanup','--processes-checked')
+        self.assertEqual(code,0,data); self.assertFalse(self.path.exists())
+
     def test_unpushed_local_main_preview_requires_review_not_push(self):
         code, data = self.cleanup('--worktree', str(self.path))
         self.assertEqual(code, 0, data)

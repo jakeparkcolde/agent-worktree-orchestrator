@@ -120,7 +120,10 @@ def inspect(path, base, record, primary, meta, now, thresholds, local_completed=
         unpushed_unique = unpushed is not None and unpushed > 0 and not (local_completed and ancestor)
         if hidden or status or in_progress or unpushed_unique:
             reasons.append('hidden index flags, dirty/ignored/untracked data, in-progress Git operation, or unpushed commits')
-        elif kinds['runtime'] or kinds['artifacts'] or kinds['scratch']:
+        # On the reviewed local-main completion path, an identical committed
+        # tree is already preserved by main. Untracked/ignored/dirty data were
+        # rejected above; do not misclassify main's own assets as local output.
+        elif (kinds['runtime'] or kinds['artifacts'] or kinds['scratch']) and not (local_completed and ancestor and tree_count == 0):
             row['classification'] = 'ARCHIVE' if kinds['artifacts'] and not kinds['runtime'] else 'REVIEW'
             reasons.append('tracked runtime/artifacts/scratch require manual preservation review')
         elif not (local_completed and reviewed_completed) and (age < thresholds[0] or idle < thresholds[0]):

@@ -354,9 +354,52 @@ def safe_close(item, root):
     code,_,err=git(primary,'worktree','remove',str(p),timeout=120)
     return code==0,err
 
+def register_awo_task(path,owner,task):
+    """Bind a Keeper worktree to the existing AWO task ledger, without dispatch."""
+    registry=Path(os.environ.get('AWO_PROJECTS_FILE',str(HOME/'agent-worktree-orchestrator/projects.yaml')))
+    if not registry.is_file(): return {'state':'unregistered','reason':'AWO registry unavailable'}
+    scripts=str(Path(__file__).resolve().parents[1]/'scripts')
+    if scripts not in sys.path: sys.path.insert(0,scripts)
+    from awo_report import project_list
+    from awo_request import load_tasks, task_lock
+    from awo_state import event, folder, pending, project_lock
+    from awo_lifecycle import bind, verify
+    code,worktrees,_=git(path,'worktree','list','--porcelain','-z')
+    if code or not worktrees.startswith(b'worktree '): raise RuntimeError('AWO primary checkout unavailable')
+    primary=Path(os.fsdecode(worktrees.split(b'\0',1)[0][9:])).resolve()
+    keys=[key for key,repo,_ in project_list(registry) if Path(repo).expanduser().resolve()==primary]
+    if not keys: return {'state':'unregistered','reason':'repository absent from AWO registry'}
+    if len(keys)!=1: raise RuntimeError('ambiguous AWO project registry')
+    project=keys[0]; file=folder(primary)/'tasks.json'
+    with project_lock(primary), task_lock(file):
+        if pending(primary): raise RuntimeError('unresolved AWO dispatch; reconcile before registration')
+        tasks=load_tasks(file)
+        matches=[item for item in tasks if item.get('path')==str(path)]
+        if len(matches)>1: raise RuntimeError('ambiguous AWO task binding')
+        if matches:
+            existing=matches[0]
+            if existing.get('project')!=project or existing.get('state')=='완료':
+                raise RuntimeError('existing AWO task requires review')
+            verify(primary,existing)
+            existing['execution_manager']='herdr'
+            existing['keeper_owner']=owner
+            event(existing,'keeper-adopt',owner=owner,keeper_task=task)
+            bound=existing
+        else:
+            bound=event({'project':project,'goal':task,'path':None,'branch':None,'identity':None,
+                         'state':'진행','next':'','execution_manager':'herdr','keeper_owner':owner},
+                        'keeper-create',owner=owner)
+            tasks.append(bound)
+            bind(primary,tasks,bound,str(path))
+        from awo_audit import save
+        save(file,tasks)
+    return {'state':'registered','project':project,'task_id':bound['id']}
+
 def adopt(path,owner,task,until):
     path=Path(path).absolute()
     if path.is_symlink(): raise ValueError('symlink cannot be adopted')
+    if not isinstance(task,str) or not task.strip(): raise ValueError('task must not be empty')
+    path=path.resolve()
     m=metadata(path)
     if not m or not m.is_dir(): raise ValueError('not a linked git worktree')
     if Path((m/'gitdir').read_text().strip()).resolve() != (path/'.git').resolve(): raise ValueError('metadata reverse pointer mismatch')
@@ -364,7 +407,14 @@ def adopt(path,owner,task,until):
     if len(duplicates)>1: raise ValueError('metadata shared')
     dt.date.fromisoformat(until)
     if not re.fullmatch(r't[0-9a-z]+',owner): raise ValueError('owner must be a local hc terminal id')
-    atomic_json(m/'keeper.json',{'owner':owner,'task':task,'until':until,'path':str(path),'updated':iso()})
+    data={'owner':owner,'task':task,'until':until,'path':str(path),'updated':iso(),
+          'awo':{'state':'pending'}}
+    atomic_json(m/'keeper.json',data)
+    try: data['awo']=register_awo_task(path,owner,task)
+    except (OSError,RuntimeError,ValueError,ImportError,subprocess.SubprocessError) as e:
+        data['awo']={'state':'error','reason':str(e)}; atomic_json(m/'keeper.json',data)
+        raise RuntimeError('Keeper metadata saved, AWO registration failed; preserve worktree: '+str(e)) from e
+    atomic_json(m/'keeper.json',data)
     return m/'keeper.json'
 
 def new(repo,task,owner,until,root):
@@ -379,7 +429,7 @@ def new(repo,task,owner,until,root):
     code,_,err=git(repo,'worktree','add','-b','keeper/'+task,str(target),'main',timeout=120)
     if code: raise RuntimeError(err)
     try: adopt(target,owner,task,until)
-    except Exception as e: raise RuntimeError(f'worktree created at {target}, owner write failed; preserve and adopt manually: {e}') from e
+    except Exception as e: raise RuntimeError(f'worktree created at {target}, owner or AWO registration failed; preserve and adopt manually: {e}') from e
     return target
 
 def is_secret(path):
@@ -689,8 +739,18 @@ def main(argv=None):
     p=sub.add_parser('snapshot'); p.add_argument('paths',nargs='*'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--state-dir',type=Path,default=STATE)
     a=ap.parse_args(argv)
     try:
-        if a.cmd=='new': print(new(a.repo,a.task,a.owner,a.until,a.root)); return 0
-        if a.cmd=='adopt': print(adopt(a.path,a.owner,a.task,a.until)); return 0
+        if a.cmd=='new':
+            path=new(a.repo,a.task,a.owner,a.until,a.root); print(path)
+            registration=owner_for(path).get('awo',{})
+            if registration.get('state')=='registered': print(f"keeper: AWO task {registration['project']}/{registration['task_id']}",file=sys.stderr)
+            else: print('keeper: AWO task not registered: '+registration.get('reason','unknown'),file=sys.stderr)
+            return 0
+        if a.cmd=='adopt':
+            result=adopt(a.path,a.owner,a.task,a.until); print(result)
+            registration=owner_for(Path(a.path)).get('awo',{})
+            if registration.get('state')=='registered': print(f"keeper: AWO task {registration['project']}/{registration['task_id']}",file=sys.stderr)
+            else: print('keeper: AWO task not registered: '+registration.get('reason','unknown'),file=sys.stderr)
+            return 0
         if a.cmd=='check':
             report=check(a.root,main_paths=primary_roots(a.state_dir/'config.json'))
             if a.close:

@@ -295,4 +295,38 @@ class KeeperTests(unittest.TestCase):
         p=self.tree('adopt'); result=k.adopt(p,'t87','keeper','2026-11-13')
         self.assertEqual(json.loads(result.read_text())['owner'],'t87'); self.assertFalse((p/'keeper.json').exists())
 
+    def test_adopt_registers_one_awo_task_and_is_idempotent(self):
+        p=self.tree('registered'); registry=self.base/'projects.yaml'
+        registry.write_text('projects:\n  sample:\n    path: "'+str(self.repo)+'"\n    base_ref: "main"\n')
+        with mock.patch.dict(os.environ,{'AWO_PROJECTS_FILE':str(registry)}), mock.patch.object(k,'ROOT',self.root):
+            result=k.adopt(p,'t87','test-goal','2026-11-13')
+            k.adopt(p,'t87','test-goal','2026-11-13')
+        keeper=json.loads(result.read_text()); tasks=json.loads((self.repo/'.git/awo/tasks.json').read_text())
+        self.assertEqual(len(tasks),1); self.assertEqual(tasks[0]['id'],keeper['awo']['task_id'])
+        self.assertEqual(tasks[0]['path'],str(p)); self.assertEqual(tasks[0]['project'],'sample')
+        self.assertEqual(tasks[0]['execution_manager'],'herdr'); self.assertEqual(tasks[0]['keeper_owner'],'t87')
+    def test_new_registers_task_in_awo(self):
+        registry=self.base/'projects.yaml'
+        registry.write_text('projects:\n  sample:\n    path: "'+str(self.repo)+'"\n    base_ref: "main"\n')
+        with mock.patch.dict(os.environ,{'AWO_PROJECTS_FILE':str(registry)}), mock.patch.object(k,'ROOT',self.root):
+            p=k.new(self.repo,'new-task','t87','2026-11-13',self.root)
+        tasks=json.loads((self.repo/'.git/awo/tasks.json').read_text())
+        self.assertEqual(len(tasks),1); self.assertEqual(tasks[0]['path'],str(p))
+        self.assertEqual(k.owner_for(p)['awo']['state'],'registered')
+    def test_ambiguous_registry_does_not_create_task(self):
+        p=self.tree('ambiguous'); registry=self.base/'projects.yaml'
+        registry.write_text('projects:\n  first:\n    path: "'+str(self.repo)+'"\n  second:\n    path: "'+str(self.repo)+'"\n')
+        with mock.patch.dict(os.environ,{'AWO_PROJECTS_FILE':str(registry)}), mock.patch.object(k,'ROOT',self.root):
+            with self.assertRaisesRegex(RuntimeError,'registration failed'): k.adopt(p,'t87','goal','2026-11-13')
+        self.assertTrue(p.exists()); self.assertEqual(k.owner_for(p)['awo']['state'],'error')
+        self.assertFalse((self.repo/'.git/awo/tasks.json').exists())
+    def test_pending_dispatch_preserves_worktree_without_registration(self):
+        p=self.tree('pending-dispatch'); registry=self.base/'projects.yaml'
+        registry.write_text('projects:\n  sample:\n    path: "'+str(self.repo)+'"\n')
+        state=self.repo/'.git/awo'; state.mkdir(exist_ok=True)
+        (state/'dispatch.json').write_text(json.dumps({'schema_version':1,'state':'pending'}))
+        with mock.patch.dict(os.environ,{'AWO_PROJECTS_FILE':str(registry)}), mock.patch.object(k,'ROOT',self.root):
+            with self.assertRaisesRegex(RuntimeError,'registration failed'): k.adopt(p,'t87','goal','2026-11-13')
+        self.assertTrue(p.exists()); self.assertFalse((state/'tasks.json').exists())
+
 if __name__=='__main__': unittest.main()

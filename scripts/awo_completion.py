@@ -94,7 +94,7 @@ def local_candidate(key, repo, path, reviewed=False):
 
 
 def finish_preview(args, repo, task, sessions=None, cleanup_rows=None):
-    from awo_lifecycle import verify, projects, cleanup_preview, session_snapshot, sessions_at
+    from awo_lifecycle import verify, projects, cleanup_preview, task_session_snapshot, sessions_at
     report = {'mode': 'PREVIEW', 'task_id': task['id'], 'path': task.get('path'),
               'result': copy.deepcopy(task.get('finish', {}).get('result', {'state': 'pending'})),
               'validation': {'state': 'required', 'source': 'executed evidence required'},
@@ -108,7 +108,7 @@ def finish_preview(args, repo, task, sessions=None, cleanup_rows=None):
         report.update(cleanup=copy.deepcopy(task['finish']['cleanup']),
                       validation=copy.deepcopy(task['finish'].get('validation', {})),
                       integration=copy.deepcopy(task['finish'].get('integration', {})))
-        report['session'] = sessions_at(sessions if sessions is not None else session_snapshot(), task['path'])
+        report['session'] = sessions_at(task_session_snapshot(task,sessions), task['path'])
         report['label'] = '완료·정리됨'
         return report
     try:
@@ -132,7 +132,7 @@ def finish_preview(args, repo, task, sessions=None, cleanup_rows=None):
             report['remaining'].append('완료 후 병합대기: configured base의 수동 통합/검토 필요')
         if current['status']:
             report['remaining'].append('미커밋 변경 보존: 명시 파일 커밋 또는 수동 보관 확인 필요')
-        report['session'] = sessions_at(sessions if sessions is not None else session_snapshot(), task['path'])
+        report['session'] = sessions_at(task_session_snapshot(task,sessions), task['path'])
         report['session']['finish_action'] = copy.deepcopy(task.get('finish', {}).get('session', {}))
         if report['session']['state'] != 'absent':
             report['remaining'].append('세션 종료 대기: --close --next TEXT --processes-checked 및 idle/draft/identity 검사 필요')
@@ -192,7 +192,7 @@ def selected_files(args, path, task):
 
 
 def finish(args, repo, file, tasks, task):
-    from awo_lifecycle import verify, handoff, park_close, session_snapshot, sessions_at
+    from awo_lifecycle import verify, handoff, park_close, task_session_snapshot, sessions_at
     if args.timeout <= 0:
         raise RuntimeError('--timeout은 양수여야 합니다.')
     if removed_confirmed(repo, task):
@@ -333,10 +333,12 @@ def finish(args, repo, file, tasks, task):
     handoff(repo, task, 'finish')
     audit.save(file, tasks)
     if args.close:
-        if sessions_at(session_snapshot(), path)['state'] == 'absent':
+        if sessions_at(task_session_snapshot(task), path)['state'] == 'absent':
             record('session', {'state': 'absent', 'at': now()})
         else:
             try:
+                if task.get('execution_manager')=='herdr':
+                    raise RuntimeError('Herdr 세션은 총괄이 별도로 확인하고 닫아야 합니다.')
                 close_args = copy.copy(args)
                 close_args.validation = '실행 검증 통과: ' + current['head']
                 park_close(close_args, repo, file, tasks, task, completed=True)
@@ -365,7 +367,7 @@ def finish(args, repo, file, tasks, task):
                                        'source': 'local main; no fetch/merge/push'})
             if (not candidate or candidate.get('classification') != 'SAFE_CLEANUP'
                     or not args.processes_checked
-                    or sessions_at(session_snapshot(), path)['state'] != 'absent'
+                    or sessions_at(task_session_snapshot(task), path)['state'] != 'absent'
                     or not processes_absent(path)):
                 raise RuntimeError('local main/기존 보존·시간 보호/세션·프로세스 확인 필요')
             verify(repo, task)
@@ -377,7 +379,7 @@ def finish(args, repo, file, tasks, task):
                 verify(repo, task)
                 if (git(repo, 'rev-parse', '--verify', base + '^{commit}') != base_head
                         or snapshot(path) != current
-                        or sessions_at(session_snapshot(), path)['state'] != 'absent'
+                        or sessions_at(task_session_snapshot(task), path)['state'] != 'absent'
                         or not processes_absent(path)):
                     raise RuntimeError('정리 직전 상태가 바뀌었거나 확인 불가')
             thresholds = tuple(float(audit.config(args.project, k, str(v))) for k, v in

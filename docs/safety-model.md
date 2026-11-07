@@ -38,7 +38,9 @@ changes or exceptions to stricter project/risk rules.
 - Require a unique completed task, current executed validation and caller-asserted
   independent review. `--reviewed-cleanup` records the assertion; it does not
   independently verify review or Run ownership. The caller checks other processes.
-- Preserve artifacts, including ignored artifacts, and tracked runtime files.
+- Preserve dirty, untracked and ignored artifacts and runtime files. For a
+  reviewed completed worktree only, tracked files already preserved in an
+  identical local-main tree do not by themselves block cleanup.
 - Preserve any worktree whose safety cannot be determined.
 - Use non-force Git worktree removal; never delete a branch as a side effect.
 
@@ -64,11 +66,14 @@ it does not bypass any other cleanup gate. Audit/watch keep their normal age rul
 File classification uses path/extension heuristics; it cannot recognize every
 artifact by meaning. All ignored/untracked files block cleanup regardless of
 category. Runtime, artifacts, scratch and code are different categories, not exemptions
-from preservation. Tracked runtime and scratch are never automatically restored or deleted.
-Artifacts are never automatically removed. Archive verification is deferred;
+from preservation. Tracked runtime, scratch and artifacts unique to a worktree
+are not automatically removed. Files identical in the contained local-main tree
+remain preserved by that tree. Archive verification is deferred;
 manually archiving a directory does not grant cleanup permission.
 
-For completed cleanup AWO checks Orca's session listing and `lsof` twice; the
+For completed cleanup AWO checks Orca's session listing and `lsof` twice; for
+Keeper-registered Herdr work it also checks every local Herdr launch and
+foreground directory, failing closed on incomplete or changing listings. The
 caller also confirms process checks. Missing or incomplete evidence blocks
 removal. These observations do not prove that a process without an open path
 cannot later access it, or prevent a new file or process after the last check;
