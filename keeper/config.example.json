@@ -1,5 +1,6 @@
 {
   "auto_close": false,
   "auto_close_after": "2026-11-20",
-  "extra_repos": []
+  "extra_repos": [],
+  "snapshot_exclude": []
 }

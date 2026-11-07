@@ -33,6 +33,9 @@ SECRET_WORDS = re.compile(r'secret|credential|password|passwd|token|private[_-]?
 KEY_EXTS = {'.pem','.p12','.pfx','.key','.keystore','.jks'}
 DEFAULT_MAIN_CHECKOUTS = (HOME/'agents', HOME/'system-ops', HOME/'security-ops')
 MAX_FILE = 50_000_000
+MAX_FOLDER_BYTES = 50_000_000
+MAX_FOLDER_FILES = 2_000
+MAX_SNAPSHOT_BYTES = 200_000_000
 GB = 1_000_000_000
 OWNER_LABELS = {'t10w':'유통사업부', 't32':'깃밥 총괄', 't1df':'콘텐츠 총괄', 't3k':'단발성 업무', 't2r':'학익 총괄', 't87':'스튜디오 총괄'}
 
@@ -322,6 +325,12 @@ def write_report(report,state_dir,board):
         for item in snapshots.get('results',[]):
             if 'error' in item: lines.append(f"- `{item['path']}`: 스냅샷 실패 — {item['error']}")
             else:
+                omitted=item.get('skipped',[])
+                if omitted:
+                    count=sum(s.get('count',1) for s in omitted)
+                    size=sum(s.get('bytes',0) for s in omitted)
+                    top=sorted(omitted,key=lambda s:s.get('bytes',0),reverse=True)[:3]
+                    lines.append(f"- `{item['path']}`: 스냅샷 제외 {count}건, {size:,}바이트 — "+', '.join(f"`{s['path']}`" for s in top)+' (별도 백업 필요)')
                 for skipped in item.get('skipped',[]):
                     if skipped.get('reason')=='secret scan':
                         lines.append(f"- `{item['path']}` / `{skipped['path']}`: {', '.join(skipped['rules'])}")
@@ -505,10 +514,14 @@ def absent_loose_branch(path,symbolic):
         if index==len(parts)-1 or not stat.S_ISDIR(info.st_mode): return False
     return False
 
+def gitleaks_executable():
+    for candidate in (shutil.which('gitleaks'), '/opt/homebrew/bin/gitleaks', '/usr/local/bin/gitleaks'):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK): return candidate
+    raise RuntimeError('secret scan unavailable: gitleaks missing')
+
 def scan_index(path, index, timeout=600):
     """Scan the entire index against an unborn HEAD; retain only path and rule IDs."""
-    executable=shutil.which('gitleaks')
-    if not executable: raise RuntimeError('secret scan unavailable: gitleaks missing')
+    executable=gitleaks_executable()
     common=Path(gout(path,'rev-parse','--path-format=absolute','--git-common-dir'))
     with tempfile.TemporaryDirectory(prefix='keeper-scan-') as scratch:
         code,_,_=run(['git','init','-q',scratch])
@@ -547,10 +560,9 @@ def remove_index_paths(path,env,names):
     code,_,_=git(path,'update-index','--force-remove','-z','--stdin',env=env,data=raw,timeout=120)
     if code: raise RuntimeError('secret scan exclusion failed')
 
-def prescan_worktree(path,names,env,skipped):
+def prescan_worktree(path,names,env,skipped,write=True,expected=None,algorithm='sha1'):
     """Scan hard-linked regular files before writing their safe contents as Git blobs."""
-    executable=shutil.which('gitleaks')
-    if not executable: raise RuntimeError('secret scan unavailable: gitleaks missing')
+    executable=gitleaks_executable()
     with tempfile.TemporaryDirectory(prefix='keeper-prescan-') as tmp, tempfile.TemporaryDirectory(prefix='keeper-ignore-') as ignore:
         root=Path(tmp); hashes={}; modes={}
         for name in names:
@@ -595,6 +607,11 @@ def prescan_worktree(path,names,env,skipped):
             try: content=(root/name).read_bytes()
             except OSError: raise RuntimeError('secret scan unavailable: working file changed')
             if hashlib.sha256(content).digest()!=hashes[name]: raise RuntimeError('secret scan unavailable: working file changed')
+            if expected is not None:
+                digest=hashlib.new(algorithm); digest.update(f'blob {len(content)}\0'.encode()); digest.update(content)
+                current=('100755' if modes[name]&0o111 else '100644',digest.hexdigest())
+                if current!=expected[name]: raise RuntimeError('working file changed during snapshot')
+            if not write: continue
             code,oid,_=git(path,'hash-object','-w','--stdin',env=env,data=content,timeout=120)
             if code: raise RuntimeError('cannot write checked object')
             mode='100755' if modes[name]&0o111 else '100644'
@@ -604,7 +621,79 @@ def prescan_worktree(path,names,env,skipped):
             if code: raise RuntimeError('cannot stage checked objects')
         return {name:sorted(rules) for name,rules in flagged.items()}
 
-def snapshot(path,when=None):
+def snapshot_excludes(config):
+    if not config.exists(): return []
+    try: obj=json.loads(config.read_text())
+    except (OSError,ValueError) as e: raise ValueError('invalid keeper config: '+str(e)) from e
+    if not isinstance(obj,dict): raise ValueError('keeper config must be an object')
+    patterns=obj.get('snapshot_exclude',[])
+    if not isinstance(patterns,list) or not all(isinstance(x,str) and x for x in patterns):
+        raise ValueError('snapshot_exclude must be a list of globs')
+    return patterns
+
+def plan_bulk(path, eligible, tracked, patterns, skipped):
+    """Group untracked files at the first directory with no tracked descendants."""
+    tracked_dirs=set()
+    for name in tracked:
+        parts=name.split('/')
+        tracked_dirs.update('/'.join(parts[:i]) for i in range(1,len(parts)))
+    groups=collections.defaultdict(list); sizes={}
+    for name in eligible:
+        try: size=(path/name).lstat().st_size
+        except OSError: size=0
+        sizes[name]=size
+        if name in tracked: continue
+        parts=name.split('/')
+        group=next(('/'.join(parts[:i]) for i in range(1,len(parts)) if '/'.join(parts[:i]) not in tracked_dirs),name)
+        groups[group].append(name)
+    removed=set()
+    for name in eligible:
+        if name not in tracked and any(fnmatch.fnmatchcase(name,p) or any(fnmatch.fnmatchcase('/'.join(name.split('/')[:i]),p) for i in range(1,len(name.split('/')))) for p in patterns):
+            removed.add(name); skipped.append({'path':nfc(name),'reason':'excluded by config','bytes':sizes[name],'count':1})
+    remaining={group:[n for n in names if n not in removed] for group,names in groups.items()}
+    def skip_group(group,names):
+        removed.update(names)
+        skipped.append({'path':nfc(group),'reason':'large data folder','bytes':sum(sizes[n] for n in names),'count':len(names)})
+    for group,names in remaining.items():
+        if names and group not in names and (len(names)>MAX_FOLDER_FILES or sum(sizes[n] for n in names)>MAX_FOLDER_BYTES): skip_group(group,names)
+    total=sum(sizes[n] for n in eligible if n not in removed and n not in tracked)
+    for group,names in sorted(remaining.items(),key=lambda item:(-sum(sizes[n] for n in item[1]),item[0])):
+        names=[n for n in names if n not in removed]
+        if total<=MAX_SNAPSHOT_BYTES: break
+        if names:
+            skip_group(group,names); total-=sum(sizes[n] for n in names)
+    return [n for n in eligible if n not in removed],sizes
+
+def head_entries(path,head):
+    if not head: return {}
+    code,out,err=git(path,'ls-tree','-r','-z','--full-tree',head,timeout=120)
+    if code: raise RuntimeError('cannot compare HEAD: '+err)
+    entries={}
+    for row in out.split(b'\0'):
+        if not row: continue
+        info,name=row.split(b'\t',1); mode,kind,oid=info.split()
+        entries[os.fsdecode(name)]=(mode.decode(),oid.decode())
+    return entries
+
+def work_entry(path,name,algorithm,expected_size=None):
+    source=path/name
+    with os.fdopen(os.open(source,os.O_RDONLY | getattr(os,'O_NOFOLLOW',0)),'rb') as f:
+        before=os.fstat(f.fileno())
+        if not stat.S_ISREG(before.st_mode): raise RuntimeError('working file changed during comparison')
+        if expected_size is not None and before.st_size!=expected_size: raise RuntimeError('working file changed during comparison')
+        h=hashlib.new(algorithm); h.update(f'blob {before.st_size}\0'.encode())
+        while True:
+            chunk=f.read(1024*1024)
+            if not chunk: break
+            h.update(chunk)
+        after=os.fstat(f.fileno())
+        if (before.st_ino,before.st_dev,before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_ino,after.st_dev,after.st_size,after.st_mtime_ns,after.st_ctime_ns):
+            raise RuntimeError('working file changed during comparison')
+        current=source.lstat()
+        if (current.st_dev,current.st_ino)!=(after.st_dev,after.st_ino): raise RuntimeError('working file changed during comparison')
+    return ('100755' if before.st_mode&0o111 else '100644',h.hexdigest())
+
+def snapshot(path,when=None,dry_run=False,exclude=None):
     path=Path(path)
     if path.is_symlink() or Path(gout(path,'rev-parse','--show-toplevel')).resolve()!=path.resolve():
         raise ValueError('snapshot path must be the actual checkout root')
@@ -622,6 +711,9 @@ def snapshot(path,when=None):
     code,out,err=git(path,'ls-files','-z','--cached','--others','--exclude-standard',timeout=120)
     if code: raise RuntimeError(err)
     names=list(dict.fromkeys(os.fsdecode(x) for x in out.split(b'\0') if x))
+    code,tracked_raw,err=git(path,'ls-files','-z','--cached',timeout=120)
+    if code: raise RuntimeError(err)
+    tracked={os.fsdecode(x) for x in tracked_raw.split(b'\0') if x}
     # NFC comparison detects ambiguous HFS+/APFS spellings, never merges collisions.
     norm=collections.defaultdict(list)
     for name in names: norm[nfc(name)].append(name)
@@ -636,6 +728,8 @@ def snapshot(path,when=None):
                 skipped.append({'path':nfc(name),'reason':'over 50 MB'}); continue
         except OSError: skipped.append({'path':nfc(name),'reason':'unreadable'}); continue
         if not f.exists() and not f.is_symlink(): continue  # deleted in the worktree
+        if name=='.gitleaks.toml': skipped.append({'path':name,'reason':'scanner configuration'}); continue
+        if not stat.S_ISREG(f.lstat().st_mode): skipped.append({'path':nfc(name),'reason':'non-regular working file'}); continue
         eligible.append(name)
     # Git clean filters are arbitrary programs and can have side effects. Never run them.
     if eligible:
@@ -647,6 +741,12 @@ def snapshot(path,when=None):
             if fields[pos+2] not in (b'unspecified',b'unset'):
                 name=os.fsdecode(fields[pos]); filtered.add(name); skipped.append({'path':nfc(name),'reason':'git clean filter'})
         eligible=[name for name in eligible if name not in filtered]
+    eligible,work_sizes=plan_bulk(path,eligible,tracked,exclude or [],skipped)
+    for item in skipped:
+        if 'bytes' not in item:
+            try: item['bytes']=(path/item['path']).lstat().st_size
+            except OSError: item['bytes']=0
+            item['count']=1
     # Start empty, so excluded tracked files never leak from HEAD into the snapshot tree.
     with tempfile.TemporaryDirectory(prefix='keeper-index-') as tmp:
         idx=str(Path(tmp)/'index'); env={'GIT_INDEX_FILE':idx, 'GIT_LITERAL_PATHSPECS':'1', 'GIT_AUTHOR_NAME':'Worktree Keeper','GIT_AUTHOR_EMAIL':'keeper@localhost','GIT_COMMITTER_NAME':'Worktree Keeper','GIT_COMMITTER_EMAIL':'keeper@localhost'}
@@ -677,35 +777,68 @@ def snapshot(path,when=None):
         for name,oid,mode in records:
             reason='secret name' if is_secret(name) else 'unicode collision' if name in collisions else 'over 50 MB' if size_map.get(oid,MAX_FILE+1)>MAX_FILE else None
             if mode==b'160000': reason='submodule'; submodules.add(name)
-            if reason: remove.append(name); skipped.append({'path':nfc(name),'reason':'staged '+reason})
+            if reason: remove.append(name); skipped.append({'path':nfc(name),'reason':'staged '+reason,'bytes':size_map.get(oid,0),'count':1})
         if remove:
             raw=b'\0'.join(os.fsencode(x) for x in remove)+b'\0'
             code,_,err=git(path,'update-index','--force-remove','-z','--stdin',env=env,data=raw,timeout=120)
             if code: raise RuntimeError('staged exclusion failed: '+err)
-        stage_findings=scan_index(path,idx)
-        remove_index_paths(path,env,stage_findings)
-        code,stage_tree,err=git(path,'write-tree',env=env)
-        if code: raise RuntimeError(err)
-        code,_,err=git(path,'read-tree','--empty',env=env)
-        if code: raise RuntimeError(err)
-        # Single NUL-delimited pathspec protects strange filenames and avoids command length limits.
+        baseline=head_entries(path,head)
+        algorithm=gout(path,'rev-parse','--show-object-format')
+        if algorithm not in ('sha1','sha256'): raise RuntimeError('unsupported object format')
+        staged_entries={name:(mode.decode(),oid) for name,oid,mode in records if name not in remove}
         eligible=[name for name in eligible if name not in submodules]
-        work_findings=prescan_worktree(path,eligible,env,skipped)
-        indexed_findings=scan_index(path,idx)
+        working_entries={name:work_entry(path,name,algorithm,work_sizes[name]) for name in eligible}
+        changed_stage={n:v for n,v in staged_entries.items() if baseline.get(n)!=v}
+        changed_work={n:v for n,v in working_entries.items() if baseline.get(n)!=v}
+        scan_idx=str(Path(tmp)/'scan-index'); scan_env=dict(env,GIT_INDEX_FILE=scan_idx)
+        code,_,err=git(path,'read-tree','--empty',env=scan_env)
+        if code: raise RuntimeError(err)
+        scan_records=[mode.encode()+b' '+oid.encode()+b'\t'+os.fsencode(name)+b'\0' for name,(mode,oid) in changed_stage.items()]
+        if scan_records:
+            code,_,err=git(path,'update-index','-z','--index-info',env=scan_env,data=b''.join(scan_records),timeout=120)
+            if code: raise RuntimeError(err)
+        stage_findings=scan_index(path,scan_idx)
+        work_idx=str(Path(tmp)/'work-index'); work_env=dict(env,GIT_INDEX_FILE=work_idx)
+        code,_,err=git(path,'read-tree','--empty',env=work_env)
+        if code: raise RuntimeError(err)
+        work_findings=prescan_worktree(path,list(changed_work),work_env,skipped,write=not dry_run,expected=changed_work,algorithm=algorithm)
+        for name,entry in working_entries.items():
+            if work_entry(path,name,algorithm,work_sizes[name])!=entry: raise RuntimeError('working file changed during snapshot')
         findings=collections.defaultdict(set)
-        for matches in (stage_findings,work_findings,indexed_findings):
+        for matches in (stage_findings,work_findings):
             for name,rules in matches.items(): findings[name].update(rules)
-        remove_index_paths(path,env,findings)
-        code,tree,err=git(path,'write-tree',env=env)
-        if code: raise RuntimeError(err)
-        # A leak in either version excludes that path from both snapshot trees.
-        code,_,err=git(path,'read-tree',stage_tree.strip().decode(),env=env)
-        if code: raise RuntimeError(err)
+        for name in findings:
+            staged_entries.pop(name,None); working_entries.pop(name,None)
+        for name,rules in sorted(findings.items()):
+            skipped.append({'path':name,'reason':'secret scan','rules':sorted(rules),'bytes':work_sizes.get(name,0),'count':1})
+        scanned_stage_count=len(changed_stage); scanned_work_count=len(changed_work)
+        changed_stage={n:v for n,v in changed_stage.items() if n not in findings}
+        changed_work={n:v for n,v in changed_work.items() if n not in findings}
+        plan={'path':str(path),'dry_run':dry_run,'eligible_count':len(working_entries),
+              'eligible_bytes':sum(work_sizes[n] for n in working_entries),
+              'eligible':[{'path':nfc(n),'bytes':work_sizes[n]} for n in working_entries],
+              'staged_changed':sorted(changed_stage),'working_changed':sorted(changed_work),
+              'staged_paths':[{'path':nfc(n),'bytes':size_map[v[1]]} for n,v in sorted(changed_stage.items())],
+              'working_paths':[{'path':nfc(n),'bytes':work_sizes[n]} for n in sorted(changed_work)],
+              'staged_changed_count':len(changed_stage),'staged_changed_bytes':sum(size_map[v[1]] for v in changed_stage.values()),
+              'working_changed_count':len(changed_work),'working_changed_bytes':sum(work_sizes[n] for n in changed_work),
+              'staged_scanned_count':scanned_stage_count,'working_scanned_count':scanned_work_count,
+              'staged_deleted':sorted(set(baseline)-set(staged_entries)),
+              'working_deleted':sorted(set(baseline)-set(working_entries)),'skipped':skipped}
+        if head and staged_entries==baseline and working_entries==baseline:
+            plan['status']='nothing beyond HEAD'; return plan
+        if dry_run: return plan
         remove_index_paths(path,env,findings)
         code,stage_tree,err=git(path,'write-tree',env=env)
         if code: raise RuntimeError(err)
-        for name,rules in sorted(findings.items()):
-            skipped.append({'path':name,'reason':'secret scan','rules':sorted(rules)})
+        unchanged=[(n,v) for n,v in working_entries.items() if n not in changed_work]
+        index_records=[mode.encode()+b' '+oid.encode()+b'\t'+os.fsencode(name)+b'\0' for name,(mode,oid) in unchanged]
+        if index_records:
+            code,_,err=git(path,'update-index','-z','--index-info',env=work_env,data=b''.join(index_records),timeout=120)
+            if code: raise RuntimeError(err)
+        remove_index_paths(path,work_env,findings)
+        code,tree,err=git(path,'write-tree',env=work_env)
+        if code: raise RuntimeError(err)
         parents=['-p',head] if head else []
         code,stage_commit,err=git(path,'commit-tree',stage_tree.strip().decode(),*parents,'-m','Worktree keeper staged snapshot',env=env)
         if code: raise RuntimeError(err)
@@ -741,7 +874,7 @@ def main(argv=None):
     p=sub.add_parser('new'); p.add_argument('repo'); p.add_argument('task'); p.add_argument('--owner',required=True); p.add_argument('--until',required=True); p.add_argument('--root',type=Path,default=ROOT)
     p=sub.add_parser('adopt'); p.add_argument('path'); p.add_argument('--owner',required=True); p.add_argument('--task',required=True); p.add_argument('--until',required=True)
     p=sub.add_parser('check'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--dry-run',action='store_true'); p.add_argument('--close',action='store_true'); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--board',type=Path,default=BOARD)
-    p=sub.add_parser('snapshot'); p.add_argument('paths',nargs='*'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--state-dir',type=Path,default=STATE)
+    p=sub.add_parser('snapshot'); p.add_argument('paths',nargs='*'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--dry-run',action='store_true')
     a=ap.parse_args(argv)
     try:
         if a.cmd=='new':
@@ -772,6 +905,7 @@ def main(argv=None):
                             ok,why=safe_close(item,a.root); report['closed'].append({'path':item['path'],'closed':ok,'reason':why})
             if not a.dry_run: write_report(report,a.state_dir,a.board)
             print(json.dumps(report,ensure_ascii=False,indent=2)); return 0 if report['context_complete'] else 2
+        excludes=snapshot_excludes(a.state_dir/'config.json')
         paths=[Path(x) for x in a.paths] if a.paths else inventory(a.root)+moved_roots()+primary_roots(a.state_dir/'config.json')
         if not a.paths:
             for candidate in list(paths):
@@ -794,9 +928,9 @@ def main(argv=None):
                         results.append({'path':str(path),'error':'metadata reverse pointer mismatch'}); continue
                 except OSError:
                     results.append({'path':str(path),'error':'metadata reverse pointer unavailable'}); continue
-            try: results.append(snapshot(path))
+            try: results.append(snapshot(path,dry_run=a.dry_run,exclude=excludes))
             except (OSError,RuntimeError,ValueError) as e: results.append({'path':str(path),'error':str(e)})
-        atomic_json(a.state_dir/'snapshot-latest.json',{'timestamp':iso(),'results':results})
+        if not a.dry_run: atomic_json(a.state_dir/'snapshot-latest.json',{'timestamp':iso(),'results':results})
         print(json.dumps(results,ensure_ascii=False,indent=2)); return 1 if any('error' in x for x in results) else 0
     except (OSError,RuntimeError,ValueError) as e:
         print(f'keeper: {e}',file=sys.stderr); return 1

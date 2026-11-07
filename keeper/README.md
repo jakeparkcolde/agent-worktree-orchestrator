@@ -10,7 +10,7 @@
 - `python3 keeper/keeper.py check --dry-run`은 읽기 전용이며 보고·알림·상태 파일도 쓰지 않는다. `check`는 현황판을 총괄별로 구분해 쓰고 JSON/로그를 남긴다. 다른 pane에 메시지를 전송하지 않는다. 7일 무변화 항목만 Jake 절에 표시한다.
 - `check --close`도 기본 비활성. 2026-11-20 이후 총괄이 확인한 뒤 `~/.local/state/worktree-keeper/config.json`에 `{"auto_close": true, "auto_close_after": "2026-11-20"}`를 명시해야 시도한다. 소유자 미지정, MOVED 기록이 없어 맥미니 확인이 필요한 저장소, ignored 데이터, 미확인 세션·프로세스, 열린 파일, 손상/공유 메타데이터, 변경, 로컬 main 미병합, plist 참조는 보존하며 분기는 삭제하지 않는다. 실제 작업에 사용하기 전 독립 검수와 실행 경계 재검토가 필요하다.
 - `python3 keeper/keeper.py snapshot [<paths>...]`은 Git refs와 object DB에 기록하며 인덱스·HEAD·작업 파일을 바꾸지 않는다. 지정 경로가 없으면 작업 폴더, 연결된 원본, MOVED 목록, `~/orca/projects/*`, `~/*-studio`, `~/agents`, `~/system-ops`, `~/security-ops`, AWO `projects.yaml`의 유효한 Git 원본을 대상으로 한다. `~/.local/state/worktree-keeper/config.json`의 `extra_repos` 배열에 절대 경로나 `~/` 경로를 추가할 수 있다. MOVED가 없는 저장소는 스튜디오 로컬 사본만 스냅샷하고 닫기는 막으며 `맥미니 확인 필요`로 표시한다. 일별 `refs/wip/<경로해시>/<YYYYMMDD>` 7개를 보존한다. 작업 상태 커밋의 부모에 스테이징 상태 커밋을 두어 둘 다 복원할 수 있다. 첫 커밋이 없는 저장소도 HEAD를 만들지 않고 보관한다. 50MB 초과·실제 비밀 추정 파일명·유니코드 충돌·서브모듈·clean filter 파일은 생략하고 JSON에 이름/사유를 기록한다. `.env.example` 같은 예시와 비밀 관련 단어가 든 소스 코드는 보관한다. 스냅샷은 백업 장치가 아니라 같은 저장소 안의 보조 보관이다.
-- 스테이징·작업 상태의 임시 인덱스를 각각 gitleaks로 검사한다. 어느 쪽에서든 발견된 경로는 두 트리에서 빼며 검사할 수 없으면 저장소 전체 스냅샷을 건너뛴다. 검사 결과에는 파일명과 규칙 ID만 남긴다. `refs/wip`은 push하지 않는다. `git push --mirror`는 금지한다. `check`는 remote push refspec과 mirror 설정을 점검한다. 스냅샷의 부모인 기존 HEAD에 이미 추적된 항목이나 기존 Git 객체는 이 검사로 제거되지 않는다.
+- 스테이징 상태는 임시 인덱스로, 작업 상태는 임시 파일로 gitleaks 검사한다. 어느 쪽에서든 발견된 경로는 두 트리에서 빼며 검사할 수 없으면 저장소 전체 스냅샷을 건너뛴다. 검사 결과에는 파일명과 규칙 ID만 남긴다. `refs/wip`은 push하지 않는다. `git push --mirror`는 금지한다. `check`는 remote push refspec과 mirror 설정을 점검한다. 스냅샷의 부모인 기존 HEAD에 이미 추적된 항목이나 기존 Git 객체는 이 검사로 제거되지 않는다.
 - 작업 파일은 검사 전 임시 하드 링크를 통해 확인하고 해시가 일치하는 검사 통과 바이트만 원형 그대로 blob에 쓴다(Git의 줄바꿈 변환은 적용하지 않음). 하드 링크가 불가능하거나 파일이 바뀌면 해당 저장소 스냅샷을 건너뛴다. 심볼릭 링크 등 일반 파일이 아닌 작업 파일과 루트 `.gitleaks.toml`은 생략한다. 이전에 이미 생성된 미참조 blob은 이 조치로 지워지지 않는다.
 - 기존 ref 정리: `python3 keeper/audit_wip.py --report <절대경로>`로 증거 목록을 먼저 기록한다. 중단 시 `--resume`, 완료된 검사에서 실패한 항목은 `--retry-failed`로 재검사한다. 검토 후 같은 명령에 `--apply`를 추가하면 검출된 ref만 기존 SHA와 비교해 삭제한다. 검사 실패는 삭제하지 않는다. 이 목록과 출력에는 값 대신 파일 경로·규칙 ID만 기록한다. ref 삭제는 비밀값 교체가 아니다. Git gc를 실행하지 않는다.
 - `--apply`는 증거의 `review_status`가 `PASS`일 때만 동작한다. 실제 Antigravity PASS와 검수 대상 일치를 총괄이 확인하기 전에는 `pending`을 바꾸지 않는다. 부분 검사 시 누락된 저장소·ref를 증거에 명시하고 보존한다.
@@ -18,6 +18,9 @@
 - 파일명 비교는 NFC로 한다. 실제 경로는 원본 철자를 유지하고 정규화 충돌은 생략한다. My Book 백업 및 해시 검증은 이 도구가 수행하지 않는다.
 
 ## 현황판·예약 작업·훅
+
+- 비밀 검사는 각 상태에서 HEAD와 다른 blob만 대상으로 하며, HEAD가 없는 저장소는 전체를 검사한다. HEAD 비교가 불가능하면 실패 보존한다. 두 상태가 모두 HEAD와 같으면 새 스냅샷을 만들지 않는다. gitleaks는 PATH 다음 `/opt/homebrew/bin/gitleaks`, `/usr/local/bin/gitleaks`에서 실행 가능한 일반 파일을 찾고 없으면 실패 보존한다.
+- 미추적 폴더의 적격 파일이 50,000,000바이트 또는 2,000개를 초과하면 폴더를 통째로 제외한다. 남은 적격 미추적 데이터가 200,000,000바이트를 초과하면 큰 폴더부터 제외한다. 추적 변경은 이 두 한도로 제외하지 않는다. 설정 `snapshot_exclude`는 미추적 경로에 적용하는 저장소 상대 glob 목록이다. 제외는 백업이 아니며 현황판에 건수·크기·상위 경로를 표시한다. `snapshot --dry-run`은 비밀 검사를 포함한 계획을 JSON으로 출력하되 저장소 객체·ref·실제 인덱스를 바꾸지 않는다.
 
 - `views-worktrees.json`은 기존 `~/.config/herdr-app/mods/studio-overview/views.json`의 `views`에 추가할 항목이다. 현재 원본을 확인해 다른 항목을 보존하고 검증한 뒤 별도 적용한다.
 - `launchagents/`의 두 파일은 스튜디오 primary checkout을 가리키는 03:30 snapshot 및 04:30 check 정의다. Jake 승인에 따라 2026-11-06 스튜디오에 등록됐다. check는 총괄별 메모만 기록하며 자동 종료는 비활성이다. 첫 snapshot은 62개 성공·unborn HEAD 1개 실패였고, 수정 후 실패한 저장소만 재검증했다. 다음 정기 snapshot 성공은 아직 미확인이다.
