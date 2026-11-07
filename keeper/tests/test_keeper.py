@@ -160,6 +160,25 @@ class KeeperTests(unittest.TestCase):
         result=k.snapshot(p)
         self.assertEqual(git(p,'show',result['ref']+':base.txt'),b'base')
         self.assertEqual(git(p,'show',result['ref']+'^:base.txt'),b'staged')
+    def test_snapshot_reuses_latest_only_when_both_trees_match(self):
+        import datetime
+        p=self.tree('dedupe'); (p/'base.txt').write_text('staged'); git(p,'add','base.txt'); (p/'base.txt').write_text('working')
+        first=k.snapshot(p,datetime.date(2026,11,1)); refs=git(p,'for-each-ref','--format=%(refname) %(objectname)','refs/wip/')
+        common=Path(k.gout(p,'rev-parse','--path-format=absolute','--git-common-dir'))
+        index=Path(k.gout(p,'rev-parse','--absolute-git-dir'))/'index'
+        def state():
+            return (git(p,'for-each-ref','--format=%(refname) %(objectname)','refs/wip/'),sorted(str(f.relative_to(common/'objects')) for f in (common/'objects').rglob('*') if f.is_file()),index.stat().st_mtime_ns,index.read_bytes())
+        before=state(); dry=k.snapshot(p,datetime.date(2026,11,2),dry_run=True)
+        self.assertEqual(dry['status'],'unchanged since '+first['ref']); self.assertEqual(before,state())
+        same=k.snapshot(p,datetime.date(2026,11,2)); self.assertEqual(same['status'],'unchanged since '+first['ref'])
+        self.assertEqual(git(p,'for-each-ref','--format=%(refname) %(objectname)','refs/wip/'),refs)
+        (p/'base.txt').write_text('new staged'); git(p,'add','base.txt'); (p/'base.txt').write_text('working')
+        second=k.snapshot(p,datetime.date(2026,11,3)); self.assertIn('ref',second)
+        (p/'base.txt').write_text('new working')
+        third=k.snapshot(p,datetime.date(2026,11,4)); self.assertIn('ref',third)
+        self.assertEqual(k.snapshot(p,datetime.date(2026,11,5),dry_run=True)['status'],'unchanged since '+third['ref'])
+        (p/'base.txt').write_text('working')  # Matches the older second snapshot, not the latest.
+        self.assertIn('ref',k.snapshot(p,datetime.date(2026,11,5)))
     def test_snapshot_exclude_config_validation(self):
         config=self.base/'config.json'; config.write_text('{"snapshot_exclude": ["data/**"]}')
         self.assertEqual(k.snapshot_excludes(config),['data/**'])
@@ -207,7 +226,8 @@ class KeeperTests(unittest.TestCase):
         (self.repo/'.env').write_text('secret'); (self.repo/'delete-me').write_text('old')
         git(self.repo,'add','-f','.env','delete-me'); git(self.repo,'commit','-qm','tracked')
         p=self.tree('retention'); (p/'delete-me').unlink(); (p/'other').write_text('data')
-        for day in range(1,9): result=k.snapshot(p,datetime.date(2026,11,day))
+        for day in range(1,9):
+            (p/'other').write_text(str(day)); result=k.snapshot(p,datetime.date(2026,11,day))
         names=git(p,'ls-tree','-r','--name-only',result['ref'])
         self.assertNotIn(b'.env',names); self.assertNotIn(b'delete-me',names)
         staged=git(p,'ls-tree','-r','--name-only',result['ref']+'^')

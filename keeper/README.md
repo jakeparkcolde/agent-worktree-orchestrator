@@ -20,6 +20,7 @@
 ## 현황판·예약 작업·훅
 
 - 비밀 검사는 각 상태에서 HEAD와 다른 blob만 대상으로 하며, HEAD가 없는 저장소는 전체를 검사한다. HEAD 비교가 불가능하면 실패 보존한다. 두 상태가 모두 HEAD와 같으면 새 스냅샷을 만들지 않는다. gitleaks는 PATH 다음 `/opt/homebrew/bin/gitleaks`, `/usr/local/bin/gitleaks`에서 실행 가능한 일반 파일을 찾고 없으면 실패 보존한다.
+- 스테이징·작업 트리가 이 작업 폴더의 최근 일별 스냅샷 두 트리와 모두 같으면 기존 ref를 보존하고 `unchanged since <ref>`를 기록한다. dry-run에서도 동일하게 판정한다.
 - 미추적 폴더의 적격 파일이 50,000,000바이트 또는 2,000개를 초과하면 폴더를 통째로 제외한다. 남은 적격 미추적 데이터가 200,000,000바이트를 초과하면 큰 폴더부터 제외한다. 추적 변경은 이 두 한도로 제외하지 않는다. 설정 `snapshot_exclude`는 미추적 경로에 적용하는 저장소 상대 glob 목록이다. 제외는 백업이 아니며 현황판에 건수·크기·상위 경로를 표시한다. `snapshot --dry-run`은 비밀 검사를 포함한 계획을 JSON으로 출력하되 저장소 객체·ref·실제 인덱스를 바꾸지 않는다.
 
 - `views-worktrees.json`은 기존 `~/.config/herdr-app/mods/studio-overview/views.json`의 `views`에 추가할 항목이다. 현재 원본을 확인해 다른 항목을 보존하고 검증한 뒤 별도 적용한다.

@@ -675,6 +675,25 @@ def head_entries(path,head):
         entries[os.fsdecode(name)]=(mode.decode(),oid.decode())
     return entries
 
+def latest_snapshot(path):
+    ident=hashlib.sha256(os.fsencode(str(path.resolve()))).hexdigest()[:12]
+    prefix=f'refs/wip/{ident}/'
+    code,out,err=git(path,'for-each-ref','--format=%(refname) %(objectname) %(symref)',prefix)
+    if code: raise RuntimeError('cannot inspect previous snapshot: '+err)
+    candidates=[]
+    for line in out.decode('ascii').splitlines():
+        fields=line.split()
+        if len(fields)>=2 and re.fullmatch(re.escape(prefix)+r'\d{8}',fields[0]):
+            if len(fields)!=2: continue  # Never follow a symbolic snapshot ref.
+            candidates.append((fields[0],fields[1]))
+    if not candidates: return None
+    ref,oid=max(candidates)
+    code,out,err=git(path,'rev-list','--parents','-n','1',oid)
+    if code: raise RuntimeError('cannot inspect previous snapshot: '+err)
+    parents=out.decode('ascii').split()
+    if len(parents)!=2 or parents[0]!=oid: raise RuntimeError('invalid previous snapshot commit')
+    return ref,head_entries(path,oid),head_entries(path,parents[1])
+
 def work_entry(path,name,algorithm,expected_size=None):
     source=path/name
     with os.fdopen(os.open(source,os.O_RDONLY | getattr(os,'O_NOFOLLOW',0)),'rb') as f:
@@ -825,6 +844,9 @@ def snapshot(path,when=None,dry_run=False,exclude=None):
               'staged_scanned_count':scanned_stage_count,'working_scanned_count':scanned_work_count,
               'staged_deleted':sorted(set(baseline)-set(staged_entries)),
               'working_deleted':sorted(set(baseline)-set(working_entries)),'skipped':skipped}
+        previous=latest_snapshot(path)
+        if previous and working_entries==previous[1] and staged_entries==previous[2]:
+            plan['status']='unchanged since '+previous[0]; return plan
         if head and staged_entries==baseline and working_entries==baseline:
             plan['status']='nothing beyond HEAD'; return plan
         if dry_run: return plan
