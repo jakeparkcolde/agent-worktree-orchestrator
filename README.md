@@ -119,8 +119,8 @@ Run your project's tests, lint, and type checks in the task worktree, review the
 For a registered task, `awo task finish PROJECT TASK_ID` previews the remaining
 lifecycle steps. Explicit `--apply --validate COMMAND` records executed checks;
 committing selected files, closing a session and cleanup each require their own
-options. `task diagnose` and snapshot-bound `task repair` inspect and repair
-device-only binding drift. See [the lifecycle guide](docs/work-lifecycle.md).
+options. `task diagnose` verifies the binding even when only its device number
+has changed; other identity changes require manual review. See [the lifecycle guide](docs/work-lifecycle.md).
 
 ### 5. Preview cleanup after merging
 

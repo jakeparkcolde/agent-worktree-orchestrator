@@ -3,11 +3,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
 spec = importlib.util.spec_from_file_location('audit', ROOT / 'scripts/awo_audit.py')
 audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
@@ -53,6 +55,18 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(self.inspect()['classification'], 'ACTIVE_IDLE')
         self.age(73)
         self.assertEqual(self.inspect()['classification'], 'SAFE_CLEANUP')
+
+    def test_device_change_preserves_age_but_inode_change_resets_it(self):
+        self.age(73)
+        first = self.meta['first_seen_at']
+        activity = self.meta['last_activity_at']
+        self.meta['gitdir_identity'][0] += 1
+        self.assertEqual(self.inspect()['classification'], 'SAFE_CLEANUP')
+        self.assertEqual(self.meta['first_seen_at'], first)
+        self.assertEqual(self.meta['last_activity_at'], activity)
+        self.meta['gitdir_identity'][1] += 1
+        self.assertEqual(self.inspect()['classification'], 'ACTIVE')
+        self.assertGreater(self.meta['first_seen_at'], first)
 
     def test_hidden_modified_file(self):
         self.git(self.wt, 'update-index', '--assume-unchanged', 'source.txt')

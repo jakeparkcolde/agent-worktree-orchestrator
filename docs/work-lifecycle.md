@@ -172,12 +172,12 @@ awo task finish app task-ID --apply --cleanup --reviewed-cleanup --processes-che
 ```bash
 awo task diagnose app task-ID
 awo task repair app task-ID                       # 읽기 전용 진단
-awo task repair app task-ID --apply --snapshot TOKEN
 ```
 
-복구는 동일 경로·브랜치·Git common-dir·worktree 등록을 확인하고 identity의 device만
-달라진 경우에 한정한다. 진단 토큰을 적용 직전 다시 확인하며 이전/현재 증거와 이벤트를
-남기고 ID를 유지한다. 경로 재생성이나 브랜치 변경은 수동 검토 대상으로 남긴다.
+진단은 동일 경로·브랜치·Git common-dir·worktree 등록을 확인한다. 재부팅 등으로
+identity의 device 번호만 달라지면 `verified`로 판정하므로 복구나 원장 마이그레이션이
+필요 없다. 기존 `repair --apply`는 이런 경우에도 기록을 고치지 않는다. Git 디렉터리
+경로·inode·`.git` mtime이나 브랜치 변경, 경로 재생성은 수동 검토 대상으로 남긴다.
 깨진 연결은 request/start에서 새 목표나 다른 폴더 지정으로 우회하지 않는다.
 
 ## 관련된 독립 주제와 명시적인 창 닫기 (추가 승인 범위)

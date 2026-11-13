@@ -71,7 +71,7 @@ def dispatch(args, locked=False):
     git(primary, 'check-ref-format', '--branch', task)
     from awo_state import project_lock, dispatch_locked
     def guard_binding():
-        from awo_request import load_tasks, normalize, identity
+        from awo_request import load_tasks, normalize, identity, identity_matches
         from awo_state import folder
         goal = (args.goal or '').split('\n인계 자료:')[0]
         selected = str(Path(args.worktree).expanduser().resolve()) if args.worktree else None
@@ -80,7 +80,7 @@ def dispatch(args, locked=False):
                 continue
             try:
                 branch = validate_worktree(primary, Path(bound['path']))
-                valid = bound['identity'] == identity(bound['path']) and bound['branch'] == 'refs/heads/' + branch
+                valid = identity_matches(bound['identity'], identity(bound['path'])) and bound['branch'] == 'refs/heads/' + branch
             except (RuntimeError, OSError, subprocess.SubprocessError):
                 valid = False
             if not valid:
@@ -93,7 +93,7 @@ def dispatch(args, locked=False):
         guard_binding()
         return dispatch_locked(args, primary, base, agent, task, launch)
     with project_lock(primary):
-        from awo_request import load_tasks, task_lock, normalize, identity
+        from awo_request import load_tasks, task_lock, normalize, identity, identity_matches
         from awo_state import folder, event, acknowledge
         from awo_audit import save
         file = folder(primary) / 'tasks.json'
@@ -105,7 +105,7 @@ def dispatch(args, locked=False):
                 raise RuntimeError('동일 목표가 이미 등록됐습니다. task resume 또는 정확한 --worktree를 사용하세요.')
             for t in tasks:
                 if t.get('path') and t['path'] == args.worktree:
-                    if t['identity'] != identity(t['path']) or t['branch'] != 'refs/heads/' + validate_worktree(primary, Path(t['path'])):
+                    if not identity_matches(t['identity'], identity(t['path'])) or t['branch'] != 'refs/heads/' + validate_worktree(primary, Path(t['path'])):
                         raise RuntimeError('기존 작업 identity 변경: task diagnose / task repair 필요')
                     if args.goal and normalize(t['goal']) != normalize(args.goal):
                         raise RuntimeError('기존 경로가 다른 목표에 연결되어 있습니다.')

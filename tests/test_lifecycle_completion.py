@@ -5,21 +5,68 @@ from test_lifecycle import LifecycleTests
 
 
 class CompletionTests(LifecycleTests):
-    def drift(self):
+    def drift(self, index=1):
         task, path = self.imported()
         file = self.repo / '.git/awo/tasks.json'
         rows = json.loads(file.read_text())
-        rows[0]['identity'][1] += 1
+        rows[0]['identity'][index] += 1
         file.write_text(json.dumps(rows))
         return rows[0], path, file
 
-    def test_request_never_overwrites_device_drift(self):
+    def test_request_accepts_device_drift(self):
         task, path, file = self.drift()
-        before = file.read_bytes()
-        report = self.report('--goal', task['goal'], '--worktree', str(path), '--apply', success=False)
-        self.assertEqual(report['action'], 'blocked')
-        self.assertIn('repair', report['reason'])
-        self.assertEqual(before, file.read_bytes())
+        report = self.report('--goal', task['goal'], '--worktree', str(path), '--apply')
+        self.assertEqual(report['action'], 'reuse')
+
+    def test_start_and_bind_accept_device_drift(self):
+        task, path, file = self.drift()
+        result = self.obj('start', 'secretary', 'existing', 'codex', task['goal'], '--worktree', str(path))
+        self.assertEqual(result['awo_dispatch']['state'], 'session_confirmed')
+        rows = json.loads(file.read_text())
+        rows[0]['identity'][1] += 1
+        file.write_text(json.dumps(rows))
+        bound = self.obj('task', 'bind', 'secretary', task['id'], '--worktree', str(path))
+        self.assertEqual(bound['path'], str(path))
+
+    def test_finish_reuses_validation_across_device_drift(self):
+        task, path = self.imported()
+        first = self.finish(task, '--apply', '--validate', 'true')
+        self.assertNotIn('blocked', first)
+        file = self.repo / '.git/awo/tasks.json'
+        rows = json.loads(file.read_text())
+        rows[0]['identity'][1] += 1
+        rows[0]['finish']['validation']['snapshot']['identity'][1] += 1
+        file.write_text(json.dumps(rows))
+        self.assertEqual(self.finish(task)['validation']['state'], 'passed')
+        result = self.finish(task, '--apply')
+        self.assertNotIn('blocked', result)
+        self.assertEqual(result['validation']['state'], 'passed')
+
+    def test_real_identity_and_branch_changes_remain_blocked(self):
+        task, path = self.imported()
+        file = self.repo / '.git/awo/tasks.json'
+        original = json.loads(file.read_text())
+        for field in ('gitdir', 'inode', 'mtime', 'branch', 'path'):
+            with self.subTest(field=field):
+                import copy
+                rows = copy.deepcopy(original)
+                if field == 'branch':
+                    rows[0]['branch'] = 'refs/heads/other'
+                elif field == 'path':
+                    rows[0]['path'] = str(self.root / 'other')
+                elif field == 'gitdir':
+                    rows[0]['identity'][0] += '-other'
+                else:
+                    rows[0]['identity'][2 if field == 'inode' else 3] += 1
+                file.write_text(json.dumps(rows))
+                result = self.report('--goal', task['goal'], '--apply', success=False)
+                self.assertEqual(result['action'], 'blocked')
+                report = self.obj('task', 'diagnose', 'secretary', task['id'])
+                self.assertFalse(report.get('verified', False))
+                self.assertFalse(report['repairable'])
+                self.assertNotEqual(self.cli('task', 'resume', 'secretary', task['id'], '--agent', 'none', success=False).returncode, 0)
+                self.assertNotEqual(self.cli('start', 'secretary', 'existing', 'codex', task['goal'], '--worktree', str(path), success=False).returncode, 0)
+                self.assertNotEqual(self.cli('task', 'finish', 'secretary', task['id'], '--apply', '--validate', 'true', success=False).returncode, 0)
 
     def test_finish_preview_is_read_only(self):
         task, path = self.imported()
@@ -46,23 +93,23 @@ class CompletionTests(LifecycleTests):
         return [*sum((['--file', n] for n in names), []), '--message', 'explicit finish',
                 '--owner-session', 'owner', '--ownership-checked']
 
-    def test_repair_preview_apply_token_history_and_stable_id(self):
+    def test_diagnose_device_drift_verified_without_repair(self):
         task, path, file = self.drift()
         before = self.metadata()
         report = self.obj('task', 'diagnose', 'secretary', task['id'])
-        self.assertTrue(report['repairable'])
+        self.assertTrue(report['verified'])
+        self.assertFalse(report['repairable'])
+        self.assertEqual(report['reason'], 'verified')
         self.assertEqual(before, self.metadata())
         self.cli('task', 'repair', 'secretary', task['id'], '--apply', success=False)
         self.assertEqual(before[file.as_posix()], self.metadata()[file.as_posix()])
-        result = self.obj('task', 'repair', 'secretary', task['id'], '--apply', '--snapshot', report['snapshot'])
-        self.assertTrue(result['repaired'])
+        self.cli('task', 'repair', 'secretary', task['id'], '--apply', '--snapshot', report['snapshot'], success=False)
         saved = self.obj('task', 'show', 'secretary', task['id'])
         self.assertEqual(saved['id'], task['id'])
-        self.assertEqual(saved['events'][-1]['previous']['identity'], task['identity'])
         self.obj('task', 'resume', 'secretary', task['id'])
 
     def test_repair_stale_branch_and_recreated_path_refused(self):
-        task, path, file = self.drift()
+        task, path, file = self.drift(index=2)
         token = self.obj('task', 'diagnose', 'secretary', task['id'])['snapshot']
         self.run_cmd('git', '-C', str(path), 'checkout', '-b', 'replacement')
         result = self.cli('task', 'repair', 'secretary', task['id'], '--apply', '--snapshot', token, success=False)
@@ -72,7 +119,7 @@ class CompletionTests(LifecycleTests):
         self.assertFalse(self.obj('task', 'diagnose', 'secretary', task['id'])['repairable'])
 
     def test_invalid_goal_cannot_bypass_via_new_goal_slug_or_path(self):
-        task, path, file = self.drift()
+        task, path, file = self.drift(index=2)
         self.config.write_text(self.config.read_text().replace('max_worktrees: 2', 'max_worktrees: 5'))
         other = self.root / 'other'
         self.git('worktree', 'add', '-b', 'other', str(other))
@@ -324,7 +371,7 @@ class CompletionTests(LifecycleTests):
         task, path, file = self.drift()
         original = repair.diagnose
         with patch.dict(os.environ, self.env):
-            first = original(str(self.repo), task)
+            first = dict(original(str(self.repo), task), repairable=True)
             second = dict(first, snapshot='concurrent-change')
             args = self.inprocess_args(task, action='repair', snapshot=first['snapshot'])
             before = file.read_bytes()

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from awo_identity import audit_identity_matches
 
 SCRIPT = Path(__file__).resolve().parent
 
@@ -86,7 +87,7 @@ def inspect(path, base, record, primary, meta, now, thresholds, local_completed=
         git_identity = Path(git(path, 'rev-parse', '--absolute-git-dir')).stat()
         link_stat = (Path(path) / '.git').stat()
         identity = [git_identity.st_dev, git_identity.st_ino, getattr(git_identity, 'st_birthtime', 0), link_stat.st_ino, link_stat.st_mtime_ns, link_stat.st_ctime_ns]
-        if meta.get('gitdir_identity') != identity:
+        if not audit_identity_matches(meta.get('gitdir_identity'), identity):
             meta.update(first_seen_at=now, last_activity_at=now, gitdir_identity=identity)
         status = git(path, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching')
         gitdir = Path(git(path, 'rev-parse', '--absolute-git-dir'))

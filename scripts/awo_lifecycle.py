@@ -16,7 +16,7 @@ import uuid
 
 import awo_audit as audit
 from awo_report import project_list, projects_file
-from awo_request import identity, load_tasks, task_lock
+from awo_request import identity, identity_matches, load_tasks, task_lock
 from awo_start import validate_worktree, orca, payload, dispatch
 from awo_state import folder, now, event, project_lock, pending, acknowledge
 from awo_planning import valid_date, planning_requested, update_planning, recommend, idea_request
@@ -124,7 +124,7 @@ def verify(repo, task):
     if not task.get('path'):
         raise RuntimeError('작업폴더가 없습니다. awo request --project KEY --goal 기록된목표 로 미리보기 후 --apply로 명시 시작하거나 task bind로 기존 폴더를 연결하세요.')
     branch = validate_worktree(Path(repo), Path(task['path']))
-    if task['identity'] != identity(task['path']) or task['branch'] != 'refs/heads/' + branch:
+    if not identity_matches(task['identity'], identity(task['path'])) or task['branch'] != 'refs/heads/' + branch:
         raise RuntimeError('작업폴더 경로/브랜치 identity가 바뀌었습니다. task diagnose / task repair로 확인하세요.')
     return branch
 
@@ -254,7 +254,7 @@ def bind(repo, tasks, task, path):
         raise RuntimeError('이미 연결된 작업은 다른 경로로 자동 교체하지 않습니다.')
     if any(t is not task and t.get('path') == path for t in tasks):
         raise RuntimeError('다른 작업에 연결된 경로입니다.')
-    if task.get('identity') and (task['identity'] != identity(path) or task['branch'] != 'refs/heads/' + branch):
+    if task.get('identity') and (not identity_matches(task['identity'], identity(path)) or task['branch'] != 'refs/heads/' + branch):
         raise RuntimeError('기존 identity와 다릅니다. task diagnose / task repair로 확인하세요.')
     task.update(path=path, branch='refs/heads/' + branch, identity=identity(path))
     event(task, 'bind', path=path)
@@ -342,7 +342,7 @@ def park_close(args, repo, file, tasks, task, completed=False):
         raise RuntimeError('--close는 --next, --validation, --processes-checked가 필요합니다.')
     if pending(repo):
         raise RuntimeError('생성 결과 미확인: 창을 닫지 않습니다.')
-    from awo_completion import snapshot
+    from awo_completion import snapshot, snapshots_match
     preserved = snapshot(task['path'], preservation=True)
     if completed:
         from awo_completion import validation_current
@@ -354,7 +354,7 @@ def park_close(args, repo, file, tasks, task, completed=False):
     handoff(repo, task, 'finish-close' if completed else 'park-close')
     audit.save(file, tasks)  # no close before durable handoff AND task record
     fresh = close_candidate(repo, task, args.input_checked)
-    if fresh != candidate or snapshot(task['path'], preservation=True) != preserved:
+    if fresh != candidate or not snapshots_match(snapshot(task['path'], preservation=True), preserved):
         raise RuntimeError('재검증 중 창/화면이 바뀌었습니다. 닫지 않습니다.')
     task['close']['state'] = 'attempting'
     audit.save(file, tasks)

@@ -13,6 +13,7 @@ import sys
 import unicodedata
 
 from awo_audit import git, records, save
+from awo_identity import identity_matches
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -133,7 +134,7 @@ def active_tasks(tasks, rows):
     active = []
     for task in tasks:
         try:
-            if task['path'] in by_path and task['branch'] == by_path[task['path']].get('branch') and task['identity'] == identity(task['path']):
+            if task['path'] in by_path and task['branch'] == by_path[task['path']].get('branch') and identity_matches(task['identity'], identity(task['path'])):
                 active.append(task)
         except (OSError, RuntimeError, subprocess.SubprocessError):
             continue
@@ -245,7 +246,7 @@ def execute(args, key, project, path, rows, file):
             if task is None:
                 task = {}
                 tasks.append(task)
-            if task.get('path') and (task['identity'] != identity(wt) or task['branch'] != row['branch']):
+            if task.get('path') and (not identity_matches(task['identity'], identity(wt)) or task['branch'] != row['branch']):
                 raise RuntimeError('연결이 변경됐습니다. task diagnose / task repair 필요')
             task.update(goal=args.goal.strip(), path=wt, branch=row['branch'], identity=identity(wt), project=key)
             if decision['action'] == 'reuse' and args.agent != 'none':

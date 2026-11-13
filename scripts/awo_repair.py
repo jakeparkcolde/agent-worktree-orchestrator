@@ -1,11 +1,11 @@
-"""Explicit, snapshot-bound repair of device-only binding drift."""
+"""Diagnose bindings and retain snapshot-bound repair safeguards."""
 import copy
 import hashlib
 import json
 from pathlib import Path
 
 from awo_audit import git, records, save
-from awo_request import identity
+from awo_request import identity, identity_matches
 from awo_start import validate_worktree
 from awo_state import event, folder
 
@@ -30,12 +30,9 @@ def diagnose(repo, task):
         out.update(current=current, evidence={'common_dir': common, 'registration': registration,
                    'head': git(path, 'rev-parse', 'HEAD')})
         old, new = stored['identity'], current['identity']
-        if stored == current:
+        if (all(stored[k] == current[k] for k in ('id', 'path', 'branch'))
+                and identity_matches(old, new)):
             out.update(reason='verified', verified=True)
-        elif (isinstance(old, list) and len(old) == len(new) == 4
-              and stored['branch'] == branch and old[1] != new[1]
-              and all(old[i] == new[i] for i in (0, 2, 3))):
-            out.update(repairable=True, reason='device만 변경: preview snapshot을 확인한 뒤 repair --apply --snapshot TOKEN')
     except (RuntimeError, OSError, ValueError, KeyError, StopIteration) as exc:
         out['reason'] = str(exc)
     out['snapshot'] = digest(out)

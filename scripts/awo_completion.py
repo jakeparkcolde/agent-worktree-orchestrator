@@ -10,6 +10,7 @@ import time
 
 import awo_audit as audit
 from awo_repair import digest
+from awo_identity import identity_matches
 from awo_state import event, now, pending
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,9 +59,23 @@ def snapshot(path, preservation=False):
     return result
 
 
+def snapshots_match(left, right):
+    """Compare complete evidence, allowing only the recorded device number to differ."""
+    if not isinstance(left, dict) or not isinstance(right, dict) or left.keys() != right.keys():
+        return left == right
+    return all(identity_matches(left[k], right[k]) if k == 'identity' else left[k] == right[k]
+               for k in left)
+
+
+def fields_match(left, right, fields):
+    return all(k in left and k in right and
+               (identity_matches(left[k], right[k]) if k == 'identity' else left[k] == right[k])
+               for k in fields)
+
+
 def validation_current(task, current):
     evidence = task.get('finish', {}).get('validation', {})
-    return evidence.get('state') == 'passed' and evidence.get('snapshot') == current
+    return evidence.get('state') == 'passed' and snapshots_match(evidence.get('snapshot'), current)
 
 
 def removed_confirmed(repo, task):
@@ -186,7 +201,7 @@ def selected_files(args, path, task):
     if staged and not (receipt.get('state') == 'staged' and receipt.get('files') == chosen
                        and receipt.get('owner_session') == args.owner_session
                        and receipt.get('message') == args.message
-                       and receipt.get('snapshot') == snapshot(path)):
+                       and snapshots_match(receipt.get('snapshot'), snapshot(path))):
         raise RuntimeError('기존 staged 변경 보존: 자동 커밋하지 않습니다.')
     return chosen
 
@@ -227,10 +242,10 @@ def finish(args, repo, file, tasks, task):
         parents = git(path, 'rev-list', '--parents', '-n', '1', 'HEAD').split()
         if (parents[1:] == [receipt.get('before_head')]
                 and git(path, 'rev-parse', 'HEAD^{tree}') == receipt.get('expected_tree')
-                and all(current.get(k) == staged.get(k) for k in ('identity', 'branch', 'files', 'flags'))
+                and fields_match(current, staged, ('identity', 'branch', 'files', 'flags'))
                 and not current['status']):
             record('commit', dict(receipt, state='committed', head=current['head'], snapshot=current, reconciled_at=now()))
-        elif current == staged:
+        elif snapshots_match(current, staged):
             record('commit', dict(receipt, state='staged', reconciled_at=now()))
         else:
             return blocked('커밋 결과가 보존된 HEAD/tree/파일과 다릅니다. 수동 검토 필요')
@@ -247,7 +262,7 @@ def finish(args, repo, file, tasks, task):
         record('validation', evidence)
         for command in args.validate:
             before = snapshot(path)
-            if before != current:
+            if not snapshots_match(before, current):
                 evidence['state'] = 'stale'
                 record('validation', evidence)
                 return blocked('검증 시작 전 작업폴더 변경: 새 검증 필요')
@@ -268,7 +283,7 @@ def finish(args, repo, file, tasks, task):
             run.update(finished_at=now(), duration_seconds=round(time.monotonic() - started, 3))
             verify(repo, task)
             after = snapshot(path)
-            evidence['state'] = 'failed' if run['exit_code'] != 0 else 'stale' if after != before else 'running'
+            evidence['state'] = 'failed' if run['exit_code'] != 0 else 'stale' if not snapshots_match(after, before) else 'running'
             record('validation', evidence)
             if evidence['state'] != 'running':
                 return blocked('검증 실패 또는 검증 중 파일 변경: commit/close/cleanup 차단')
@@ -285,7 +300,7 @@ def finish(args, repo, file, tasks, task):
             try:
                 chosen = selected_files(args, path, task)
                 verify(repo, task)
-                if snapshot(path) != current:
+                if not snapshots_match(snapshot(path), current):
                     raise RuntimeError('커밋 전 snapshot 변경')
                 receipt = {'state': 'preparing', 'files': chosen, 'message': args.message,
                            'owner_session': args.owner_session, 'ownership_checked': True,
@@ -298,11 +313,11 @@ def finish(args, repo, file, tasks, task):
                 receipt.update(state='staged', snapshot=staged)
                 record('commit', receipt)
                 # Staging is expected; all actual content, HEAD and binding must remain identical.
-                if any(staged[k] != current[k] for k in ('head', 'identity', 'branch', 'files', 'flags')):
+                if not fields_match(staged, current, ('head', 'identity', 'branch', 'files', 'flags')):
                     raise RuntimeError('staging 중 파일 변경: staged 보존, 새 검증 필요')
                 expected_tree = git(path, 'write-tree')
                 verify(repo, task)
-                if snapshot(path) != staged:
+                if not snapshots_match(snapshot(path), staged):
                     raise RuntimeError('커밋 직전 snapshot 변경')
                 receipt.update(state='attempting', expected_tree=expected_tree)
                 record('commit', receipt)
@@ -310,7 +325,7 @@ def finish(args, repo, file, tasks, task):
                 after = snapshot(path)
                 parents = git(path, 'rev-list', '--parents', '-n', '1', 'HEAD').split()
                 if (parents[1:] != [current['head']] or git(path, 'rev-parse', 'HEAD^{tree}') != expected_tree
-                        or any(after[k] != current[k] for k in ('identity', 'branch', 'files', 'flags'))):
+                        or not fields_match(after, current, ('identity', 'branch', 'files', 'flags'))):
                     raise RuntimeError('커밋 결과/후크 변경 확인 필요: 재검증 전 종료/정리 차단')
                 receipt.update(state='committed', head=after['head'], snapshot=after)
                 record('commit', receipt)
@@ -371,14 +386,14 @@ def finish(args, repo, file, tasks, task):
                     or not processes_absent(path)):
                 raise RuntimeError('local main/기존 보존·시간 보호/세션·프로세스 확인 필요')
             verify(repo, task)
-            if snapshot(path) != current:
+            if not snapshots_match(snapshot(path), current):
                 raise RuntimeError('정리 직전 파일 변경: 보존합니다.')
             handoff(repo, task, 'finish-cleanup')
             record('cleanup', dict(cleanup, state='attempting', head=current['head'], identity=current['identity']))
             def guard():
                 verify(repo, task)
                 if (git(repo, 'rev-parse', '--verify', base + '^{commit}') != base_head
-                        or snapshot(path) != current
+                        or not snapshots_match(snapshot(path), current)
                         or sessions_at(task_session_snapshot(task), path)['state'] != 'absent'
                         or not processes_absent(path)):
                     raise RuntimeError('정리 직전 상태가 바뀌었거나 확인 불가')
