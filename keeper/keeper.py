@@ -37,7 +37,9 @@ MAX_FOLDER_BYTES = 50_000_000
 MAX_FOLDER_FILES = 2_000
 MAX_SNAPSHOT_BYTES = 200_000_000
 GB = 1_000_000_000
-OWNER_LABELS = {'t10w':'유통사업부', 't32':'깃밥 총괄', 't1df':'콘텐츠 총괄', 't3k':'단발성 업무', 't2r':'학익 총괄', 't87':'스튜디오 총괄'}
+STUDIO_LEAD = 't2py'
+CONTENT_LEAD = 't2q3'
+OWNER_LABELS = {'t2py':'스튜디오 총괄', 't2q1':'깃밥 총괄', 't2q2':'맥미니 운영 재작성 총괄', 't2q3':'콘텐츠 총괄', 't2q5':'네이버 순위 총괄', 't2q6':'작업폴더 관리 총괄', 't2q8':'마케팅 총괄', 't2qd':'판매 실무', 't2tk':'유통 실무', 't2pq':'학익 총괄', 't2rn':'SNS 총괄', 't2vd':'맥미니 운영 재작성 총괄', 't2qg':'단발성 업무'}
 
 def nfc(value):
     return unicodedata.normalize('NFC', str(value))
@@ -291,9 +293,9 @@ def write_report(report,state_dir,board):
             item['unchanged_days']=round(age,1); item['jake_waiting']=age>7
             current[key]={'fingerprint':fp,'first_seen':first}
         if item['classification']=='C' and not item.get('flags'): continue
-        targets={item.get('owner') or 't87'}
-        if any('over 20 GB' in f for f in item.get('flags',[])): targets.add('t87')
-        if any('review drafts' in f for f in item.get('flags',[])): targets.add('t1df')
+        targets={item.get('owner') or STUDIO_LEAD}
+        if any('over 20 GB' in f for f in item.get('flags',[])): targets.add(STUDIO_LEAD)
+        if any('review drafts' in f for f in item.get('flags',[])): targets.add(CONTENT_LEAD)
         details=item.get('flags',[])+item.get('reasons',[])
         if item.get('changes'): details.append(f"미커밋 {item['changes']}건")
         if item.get('merged') is False: details.append('로컬 main 미병합')
@@ -303,9 +305,9 @@ def write_report(report,state_dir,board):
         line=f"- **{item['classification']}** `{item['path']}` — "+(', '.join(details) or '확인 필요')
         for target in targets: groups[target].append(line)
     for alert in report.get('main_review_drafts',[]):
-        groups['t1df'].append(f"- 원본 회차 review-draft {alert['count']}개: `{alert['path']}`")
+        groups[CONTENT_LEAD].append(f"- 원본 회차 review-draft {alert['count']}개: `{alert['path']}`")
     if report['free_bytes'] is not None and report['free_bytes']<300*GB:
-        groups['t87'].append(f"- 스튜디오 내장 여유 공간 300 GB 미만: {report['free_bytes']/GB:.1f} GB")
+        groups[STUDIO_LEAD].append(f"- 스튜디오 내장 여유 공간 300 GB 미만: {report['free_bytes']/GB:.1f} GB")
     counts=collections.Counter(i['classification'] for i in report['items'])
     lines=['# 작업 폴더 현황',f"점검: {report['timestamp']}",'','## Jake 결정 대기']
     waiting=[i for i in report['items'] if i.get('jake_waiting') and i.get('kind')!='symlink']

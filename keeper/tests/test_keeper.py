@@ -248,7 +248,7 @@ class KeeperTests(unittest.TestCase):
         with mock.patch.object(k,'run',side_effect=AssertionError('report must never launch a process')):
             k.write_report(report,state,board); k.write_report(report,state,board)
         content=board.read_text(); self.assertIn('## Jake 결정 대기\n- 없음',content)
-        self.assertIn('### 유통사업부 (t10w)',content); self.assertIn('### 스튜디오 총괄 (t87)',content)
+        self.assertIn('### t10w',content); self.assertIn('### 스튜디오 총괄 (t2py)',content)
         self.assertIn('300 GB 미만',content); self.assertIn('## 자동 처리 제외',content)
         self.assertNotIn(str(link),content.split('## 총괄별 확인')[1].split('## 자동 처리 제외')[0])
         saved=json.loads((state/'state.json').read_text()); key=k.nfc(str(p))
@@ -258,6 +258,19 @@ class KeeperTests(unittest.TestCase):
         (state/'state.json').write_text(json.dumps(saved))
         k.write_report(k.check(self.root,self.ctx),state,board)
         self.assertIn('변화 없음 8',board.read_text())
+    def test_board_routes_review_draft_owner_once_and_unowned_to_studio_lead(self):
+        reviewed=self.tree('reviewed'); unowned=self.tree('unowned')
+        report=k.check(self.root,self.ctx)
+        items={Path(item['path']).name:item for item in report['items']}
+        items['reviewed']['owner']='t2q3'; items['reviewed']['flags'].append('review drafts 3: episode')
+        items['unowned']['owner']=None
+        state=self.base/'state'; board=self.base/'board.md'
+        k.write_report(report,state,board)
+        content=board.read_text()
+        section=content.split('### 콘텐츠 총괄 (t2q3)',1)[1].split('\n### ',1)[0]
+        self.assertEqual(section.count(f'`{reviewed}`'),1)
+        studio=content.split('### 스튜디오 총괄 (t2py)',1)[1].split('\n### ',1)[0]
+        self.assertIn(f'`{unowned}`',studio)
     def test_removed_notify_flag_rejected(self):
         with mock.patch('sys.stderr'):
             with self.assertRaises(SystemExit) as exc: k.main(['check','--notify'])

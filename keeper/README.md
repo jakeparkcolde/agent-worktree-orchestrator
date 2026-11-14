@@ -3,8 +3,8 @@
 독립 Python 모듈이며 AWO가 만든 작업에 한정하지 않는다. 스튜디오 전체 `~/orca/workspaces/<repo>/<task>`와 해당 원본 및 MOVED 원본 저장소, 현황판 메모와 별도 Git 스냅샷을 다룬다. AWO의 기존 명령·스케줄을 바꾸지 않는다. 설정·운영을 켜기 전 Antigravity 검수가 필요하다.
 
 - 2026-11-06 t87 결정 당시 HERDR t1hd의 Codex가 전용 작업 폴더에서 구현했다. 이후 Studio 기본은 Herdr 작업자와 keeper 소유자 기록이며, Orca는 선택한 경우의 별도 경로다. owner=t87, task=worktree-keeper, until=2026-11-13.
-- `python3 keeper/keeper.py new <primary-repo> <task> --owner t87 --until 2026-11-13`
-- `python3 keeper/keeper.py adopt <worktree-path> --task <task> --owner t87 --until 2026-11-13`
+- `python3 keeper/keeper.py new <primary-repo> <task> --owner <lead-terminal> --until 2026-11-13`
+- `python3 keeper/keeper.py adopt <worktree-path> --task <task> --owner <lead-terminal> --until 2026-11-13`
 - `new`와 `adopt`는 AWO `projects.yaml`에 원본이 유일하게 등록된 경우 같은 폴더를 AWO 작업 장부에 연결하고 작업 ID를 stderr와 Git worktree 메타데이터 `keeper.json`에 기록한다. 같은 목표로 같은 폴더를 다시 adopt해도 중복 작업을 만들지 않으며, 기존 AWO 작업과 목표가 다르면 연결하지 않는다. 등록되지 않은 원본은 경고와 함께 폴더를 보존하며 AWO 자동 정리 대상이 아니다. 손상·중복·진행 중인 AWO 기록 등으로 연결하지 못해도 폴더를 보존하고 오류를 보고한다. 새 등록 정보가 대기·실패·미등록 상태면 Keeper의 별도 자동 종료도 차단한다.
 - 작업자는 변경을 커밋한 뒤 해당 ID로 `AWO_PROJECTS_FILE=~/agent-worktree-orchestrator/projects.yaml ~/agent-worktree-orchestrator/bin/awo task finish <project> <task-id> --apply --validate '<실제 검증 명령>'`을 실행해 현재 상태의 실행 검증과 완료를 기록한다. 독립 검토와 로컬 main 통합 후 총괄이 `awo cleanup <project> --worktree <정확한 경로> --apply --reviewed-cleanup --processes-checked`를 실행한다. Herdr 등록 작업은 Orca와 Herdr 세션 목록을 둘 다 확인하며 어느 쪽이든 불완전하거나 사용 중이면 정리를 거부한다. 세션 종료는 별도 감독 절차다.
 - `python3 keeper/keeper.py check --dry-run`은 읽기 전용이며 보고·알림·상태 파일도 쓰지 않는다. `check`는 현황판을 총괄별로 구분해 쓰고 JSON/로그를 남긴다. 다른 pane에 메시지를 전송하지 않는다. 7일 무변화 항목만 Jake 절에 표시한다.
