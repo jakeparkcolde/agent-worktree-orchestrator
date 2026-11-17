@@ -99,11 +99,11 @@ class KeeperTests(unittest.TestCase):
                 if len(scans)==1: source.write_bytes(b'stable after retry')
             return result
         output=io.StringIO()
-        with mock.patch.object(k,'run',side_effect=rewrite_after_scan), mock.patch.object(k.time,'sleep') as pause, mock.patch('sys.stdout',output):
+        with mock.patch.object(k,'run',side_effect=rewrite_after_scan), mock.patch.object(k,'time') as retry_time, mock.patch('sys.stdout',output):
             code=k.main(['snapshot',str(p),'--root',str(self.root),'--state-dir',str(self.base/'state')])
         self.assertEqual(code,0); result=json.loads(output.getvalue())[0]; self.assertNotIn('error',result)
         self.assertEqual(scans,[b'before scan',b'stable after retry'])
-        pause.assert_called_once_with(k.SNAPSHOT_CHANGE_RETRY_DELAY)
+        retry_time.sleep.assert_called_once_with(k.SNAPSHOT_CHANGE_RETRY_DELAY)
         self.assertEqual(git(p,'show',result['ref']+':busy.txt'),scans[-1])
     def test_snapshot_persistent_changes_fail_closed_without_unscanned_blobs(self):
         p=self.tree('always-changed'); source=p/'busy.txt'; source.write_bytes(b'initial version')
@@ -121,12 +121,12 @@ class KeeperTests(unittest.TestCase):
                 else: scanned.append((scan_root/'safe.txt').read_bytes())
             return result
         output=io.StringIO()
-        with mock.patch.object(k,'run',side_effect=rewrite_after_scan), mock.patch.object(k.time,'sleep') as pause, mock.patch('sys.stdout',output):
+        with mock.patch.object(k,'run',side_effect=rewrite_after_scan), mock.patch.object(k,'time') as retry_time, mock.patch('sys.stdout',output):
             code=k.main(['snapshot',str(p),str(stable),'--root',str(self.root),'--state-dir',str(self.base/'state')])
         results=json.loads(output.getvalue()); self.assertEqual(code,1)
         self.assertRegex(results[0]['error'],r'1 distinct changed file\(s\) observed across 3 attempts; snapshot not saved')
         self.assertNotIn('error',results[1]); self.assertEqual(git(stable,'show',results[1]['ref']+':safe.txt'),b'stable repo')
-        self.assertEqual(pause.call_args_list,[mock.call(k.SNAPSHOT_CHANGE_RETRY_DELAY)]*2)
+        self.assertEqual(retry_time.sleep.call_args_list,[mock.call(k.SNAPSHOT_CHANGE_RETRY_DELAY)]*2)
         self.assertEqual(len(scanned),4); self.assertEqual(written,[b'stable repo'])
         self.assertEqual(git(p,'for-each-ref','--format=%(refname)',f'refs/wip/{hashlib.sha256(os.fsencode(str(p.resolve()))).hexdigest()[:12]}/'),b'')
         unscanned=source.read_bytes()
@@ -147,10 +147,10 @@ class KeeperTests(unittest.TestCase):
                         scans.append(args); return response
                     return real(args,*a,**kw)
                 output=io.StringIO()
-                with mock.patch.object(k,'run',side_effect=fail_worktree_scan), mock.patch.object(k.time,'sleep') as pause, mock.patch('sys.stdout',output):
+                with mock.patch.object(k,'run',side_effect=fail_worktree_scan), mock.patch.object(k,'time') as retry_time, mock.patch('sys.stdout',output):
                     code=k.main(['snapshot',str(p),'--root',str(self.root),'--state-dir',str(self.base/label)])
                 self.assertEqual(code,1); self.assertEqual(json.loads(output.getvalue())[0]['error'],error)
-                self.assertEqual(len(scans),1); pause.assert_not_called()
+                self.assertEqual(len(scans),1); retry_time.sleep.assert_not_called()
                 self.assertEqual(git(p,'for-each-ref','--format=%(refname)','refs/wip/'),b'')
     def test_snapshot_retries_comparison_and_dry_run_changes(self):
         for phase in ('initial comparison','before prescan','final comparison'):
@@ -167,9 +167,9 @@ class KeeperTests(unittest.TestCase):
                     scans.append(args[1]); result=real_scan(*args,**kw)
                     if phase=='final comparison' and len(scans)==1: source.write_text('a different size')
                     return result
-                with mock.patch.object(k,'work_entry',side_effect=entry), mock.patch.object(k,'prescan_worktree',side_effect=scan), mock.patch.object(k.time,'sleep') as pause:
+                with mock.patch.object(k,'work_entry',side_effect=entry), mock.patch.object(k,'prescan_worktree',side_effect=scan), mock.patch.object(k,'time') as retry_time:
                     result=k.snapshot(p,dry_run=True)
-                self.assertIn('busy.txt',result['working_changed']); pause.assert_called_once_with(k.SNAPSHOT_CHANGE_RETRY_DELAY)
+                self.assertIn('busy.txt',result['working_changed']); retry_time.sleep.assert_called_once_with(k.SNAPSHOT_CHANGE_RETRY_DELAY)
                 self.assertEqual(git(p,'for-each-ref','--format=%(refname)','refs/wip/'),b'')
     def test_gitleaks_lookup_fallback_and_fail_closed(self):
         with mock.patch.object(k.shutil,'which',return_value=None), mock.patch.object(k.os.path,'isfile',side_effect=lambda p:p=='/opt/homebrew/bin/gitleaks'), mock.patch.object(k.os,'access',return_value=True):
@@ -341,17 +341,17 @@ class KeeperTests(unittest.TestCase):
         (state/'state.json').write_text(json.dumps(saved))
         k.write_report(k.check(self.root,self.ctx),state,board)
         self.assertIn('변화 없음 8',board.read_text())
-    def aged_owner_report(self,name,ownership):
+    def aged_owner_report(self,name,ownership,days=8):
         p=self.tree(name); (p/'new.txt').write_text('changed')
         k.atomic_json(k.metadata(p)/'keeper.json',ownership)
         report=k.check(self.root,self.ctx); item=next(i for i in report['items'] if i['path']==str(p))
         state=self.base/('state-'+name); board=self.base/(name+'.md')
-        first=(k.dt.datetime.now(k.dt.timezone.utc)-k.dt.timedelta(days=8)).isoformat()
+        first=(k.dt.datetime.now(k.dt.timezone.utc)-k.dt.timedelta(days=days)).isoformat()
         k.atomic_json(state/'state.json',{k.nfc(str(p)):{'fingerprint':k.fingerprint(item),'first_seen':first}})
         with mock.patch.object(k,'run',side_effect=AssertionError('report must never launch a process')):
             k.write_report(report,state,board)
         saved=json.loads((state/'state.json').read_text())[k.nfc(str(p))]
-        self.assertEqual(saved['first_seen'],first); self.assertEqual(item['unchanged_days'],8.0)
+        self.assertEqual(saved['first_seen'],first); self.assertEqual(item['unchanged_days'],round(days,1))
         return p,item,board.read_text()
     def test_board_future_and_today_owner_deadlines_stay_with_owner(self):
         for name,owner,delta in (('future-owner','t2pq',9),('today-owner','t10w',0)):
@@ -365,6 +365,22 @@ class KeeperTests(unittest.TestCase):
                 label='학익 총괄 (t2pq)' if owner=='t2pq' else owner
                 self.assertIn(f'- {p} — B, 주인 {label}, {until}까지, 변화 없음 8.0일',held)
                 self.assertIn('## Jake 결정 대기\n- 없음\n\n## 주인 처리 예정',content)
+    def test_board_owner_held_section_only_lists_items_older_than_seven_days(self):
+        now=k.dt.datetime.now(k.dt.timezone.utc)
+        class FrozenDatetime(k.dt.datetime):
+            @classmethod
+            def now(cls,tz=None): return now
+        until=(k.dt.date.today()+k.dt.timedelta(days=9)).isoformat()
+        with mock.patch.object(k.dt,'datetime',FrozenDatetime):
+            for n,age in enumerate((0,6,7,7.01,8)):
+                with self.subTest(age=age):
+                    p,item,content=self.aged_owner_report('held-age-'+str(n),{'owner':'t2pq','until':until},days=age)
+                    held=content.split('## 주인 처리 예정\n',1)[1].split('\n## ',1)[0]
+                    self.assertEqual(str(p) in held,age>7)
+                    self.assertFalse(item['jake_waiting'])
+                    if age<=7: self.assertIn('- 없음',held)
+                    lead=content.split('### 학익 총괄 (t2pq)\n',1)[1].split('\n### ',1)[0]
+                    self.assertIn(f'`{p}`',lead)
     def test_board_expired_owner_deadline_returns_to_jake(self):
         yesterday=(k.dt.date.today()-k.dt.timedelta(days=1)).isoformat()
         p,item,content=self.aged_owner_report('expired-owner',{'owner':'t2pq','until':yesterday})

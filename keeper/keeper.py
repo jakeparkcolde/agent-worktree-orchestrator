@@ -298,7 +298,7 @@ def write_report(report,state_dir,board):
             except (ValueError,TypeError): until=None
             held=bool(ownership.get('owner') and until is not None and until>=today)
             item['unchanged_days']=round(age,1); item['jake_waiting']=age>7 and not held
-            if held: owner_held.append((item,ownership['owner'],until))
+            if held and age>7: owner_held.append((item,ownership['owner'],until))
             current[key]={'fingerprint':fp,'first_seen':first}
         if item['classification']=='C' and not item.get('flags'): continue
         targets={item.get('owner') or STUDIO_LEAD}
