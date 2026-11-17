@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from xml.parsers.expat import ExpatError
 from pathlib import Path
@@ -36,6 +37,8 @@ MAX_FILE = 50_000_000
 MAX_FOLDER_BYTES = 50_000_000
 MAX_FOLDER_FILES = 2_000
 MAX_SNAPSHOT_BYTES = 200_000_000
+SNAPSHOT_CHANGE_RETRIES = 2
+SNAPSHOT_CHANGE_RETRY_DELAY = 5
 GB = 1_000_000_000
 STUDIO_LEAD = 't2py'
 CONTENT_LEAD = 't2q3'
@@ -562,6 +565,11 @@ def remove_index_paths(path,env,names):
     code,_,_=git(path,'update-index','--force-remove','-z','--stdin',env=env,data=raw,timeout=120)
     if code: raise RuntimeError('secret scan exclusion failed')
 
+class WorkingFileChanged(RuntimeError):
+    def __init__(self,name):
+        super().__init__('working file changed during snapshot')
+        self.name=name
+
 def prescan_worktree(path,names,env,skipped,write=True,expected=None,algorithm='sha1'):
     """Scan hard-linked regular files before writing their safe contents as Git blobs."""
     executable=gitleaks_executable()
@@ -579,7 +587,7 @@ def prescan_worktree(path,names,env,skipped,write=True,expected=None,algorithm='
                 os.link(src,dest,follow_symlinks=False)
                 linked=dest.lstat()
                 if not stat.S_ISREG(linked.st_mode) or (linked.st_dev,linked.st_ino)!=(info.st_dev,info.st_ino):
-                    raise RuntimeError('secret scan unavailable: working file changed')
+                    raise WorkingFileChanged(name)
                 with dest.open('rb') as f: hashes[name]=hashlib.file_digest(f,'sha256').digest() if hasattr(hashlib,'file_digest') else hashlib.sha256(f.read()).digest()
                 modes[name]=info.st_mode
             except OSError: raise RuntimeError('secret scan unavailable: cannot safely link working file')
@@ -607,12 +615,12 @@ def prescan_worktree(path,names,env,skipped,write=True,expected=None,algorithm='
         for name in hashes:
             if name in flagged: continue
             try: content=(root/name).read_bytes()
-            except OSError: raise RuntimeError('secret scan unavailable: working file changed')
-            if hashlib.sha256(content).digest()!=hashes[name]: raise RuntimeError('secret scan unavailable: working file changed')
+            except OSError: raise WorkingFileChanged(name)
+            if hashlib.sha256(content).digest()!=hashes[name]: raise WorkingFileChanged(name)
             if expected is not None:
                 digest=hashlib.new(algorithm); digest.update(f'blob {len(content)}\0'.encode()); digest.update(content)
                 current=('100755' if modes[name]&0o111 else '100644',digest.hexdigest())
-                if current!=expected[name]: raise RuntimeError('working file changed during snapshot')
+                if current!=expected[name]: raise WorkingFileChanged(name)
             if not write: continue
             code,oid,_=git(path,'hash-object','-w','--stdin',env=env,data=content,timeout=120)
             if code: raise RuntimeError('cannot write checked object')
@@ -700,8 +708,8 @@ def work_entry(path,name,algorithm,expected_size=None):
     source=path/name
     with os.fdopen(os.open(source,os.O_RDONLY | getattr(os,'O_NOFOLLOW',0)),'rb') as f:
         before=os.fstat(f.fileno())
-        if not stat.S_ISREG(before.st_mode): raise RuntimeError('working file changed during comparison')
-        if expected_size is not None and before.st_size!=expected_size: raise RuntimeError('working file changed during comparison')
+        if not stat.S_ISREG(before.st_mode): raise WorkingFileChanged(name)
+        if expected_size is not None and before.st_size!=expected_size: raise WorkingFileChanged(name)
         h=hashlib.new(algorithm); h.update(f'blob {before.st_size}\0'.encode())
         while True:
             chunk=f.read(1024*1024)
@@ -709,12 +717,23 @@ def work_entry(path,name,algorithm,expected_size=None):
             h.update(chunk)
         after=os.fstat(f.fileno())
         if (before.st_ino,before.st_dev,before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_ino,after.st_dev,after.st_size,after.st_mtime_ns,after.st_ctime_ns):
-            raise RuntimeError('working file changed during comparison')
+            raise WorkingFileChanged(name)
         current=source.lstat()
-        if (current.st_dev,current.st_ino)!=(after.st_dev,after.st_ino): raise RuntimeError('working file changed during comparison')
+        if (current.st_dev,current.st_ino)!=(after.st_dev,after.st_ino): raise WorkingFileChanged(name)
     return ('100755' if before.st_mode&0o111 else '100644',h.hexdigest())
 
 def snapshot(path,when=None,dry_run=False,exclude=None):
+    changed=set()
+    for attempt in range(SNAPSHOT_CHANGE_RETRIES+1):
+        try:
+            return _snapshot_once(path,when=when,dry_run=dry_run,exclude=exclude)
+        except WorkingFileChanged as e:
+            changed.add(e.name)
+            if attempt==SNAPSHOT_CHANGE_RETRIES:
+                raise RuntimeError(f'working file changed during snapshot: {len(changed)} distinct changed file(s) observed across {attempt+1} attempts; snapshot not saved') from e
+            time.sleep(SNAPSHOT_CHANGE_RETRY_DELAY)
+
+def _snapshot_once(path,when=None,dry_run=False,exclude=None):
     path=Path(path)
     if path.is_symlink() or Path(gout(path,'rev-parse','--show-toplevel')).resolve()!=path.resolve():
         raise ValueError('snapshot path must be the actual checkout root')
@@ -824,7 +843,7 @@ def snapshot(path,when=None,dry_run=False,exclude=None):
         if code: raise RuntimeError(err)
         work_findings=prescan_worktree(path,list(changed_work),work_env,skipped,write=not dry_run,expected=changed_work,algorithm=algorithm)
         for name,entry in working_entries.items():
-            if work_entry(path,name,algorithm,work_sizes[name])!=entry: raise RuntimeError('working file changed during snapshot')
+            if work_entry(path,name,algorithm,work_sizes[name])!=entry: raise WorkingFileChanged(name)
         findings=collections.defaultdict(set)
         for matches in (stage_findings,work_findings):
             for name,rules in matches.items(): findings[name].update(rules)

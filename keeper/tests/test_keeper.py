@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import plistlib
@@ -88,6 +89,88 @@ class KeeperTests(unittest.TestCase):
         with mock.patch.object(k,'gitleaks_executable',side_effect=RuntimeError('secret scan unavailable')):
             with self.assertRaisesRegex(RuntimeError,'secret scan unavailable'): k.snapshot(p)
         self.assertEqual(git(p,'for-each-ref','--format=%(refname)','refs/wip/'),b'')
+    def test_snapshot_retries_file_changed_after_scan_once(self):
+        p=self.tree('changed-once'); source=p/'busy.txt'; source.write_bytes(b'before scan')
+        real=k.run; scans=[]
+        def rewrite_after_scan(args,*a,**kw):
+            result=real(args,*a,**kw)
+            if len(args)>1 and args[1]=='dir':
+                scans.append((Path(kw['cwd'])/'busy.txt').read_bytes())
+                if len(scans)==1: source.write_bytes(b'stable after retry')
+            return result
+        output=io.StringIO()
+        with mock.patch.object(k,'run',side_effect=rewrite_after_scan), mock.patch.object(k.time,'sleep') as pause, mock.patch('sys.stdout',output):
+            code=k.main(['snapshot',str(p),'--root',str(self.root),'--state-dir',str(self.base/'state')])
+        self.assertEqual(code,0); result=json.loads(output.getvalue())[0]; self.assertNotIn('error',result)
+        self.assertEqual(scans,[b'before scan',b'stable after retry'])
+        pause.assert_called_once_with(k.SNAPSHOT_CHANGE_RETRY_DELAY)
+        self.assertEqual(git(p,'show',result['ref']+':busy.txt'),scans[-1])
+    def test_snapshot_persistent_changes_fail_closed_without_unscanned_blobs(self):
+        p=self.tree('always-changed'); source=p/'busy.txt'; source.write_bytes(b'initial version')
+        stable=self.tree('stable'); (stable/'safe.txt').write_bytes(b'stable repo')
+        real=k.run; scanned=[]; written=[]
+        def rewrite_after_scan(args,*a,**kw):
+            if 'hash-object' in args and '-w' in args:
+                content=kw['data']; self.assertIn(content,scanned); written.append(content)
+            result=real(args,*a,**kw)
+            if len(args)>1 and args[1]=='dir':
+                scan_root=Path(kw['cwd'])
+                if (scan_root/'busy.txt').exists():
+                    scanned.append((scan_root/'busy.txt').read_bytes())
+                    source.write_bytes(f'unscanned version {len(scanned)}'.encode())
+                else: scanned.append((scan_root/'safe.txt').read_bytes())
+            return result
+        output=io.StringIO()
+        with mock.patch.object(k,'run',side_effect=rewrite_after_scan), mock.patch.object(k.time,'sleep') as pause, mock.patch('sys.stdout',output):
+            code=k.main(['snapshot',str(p),str(stable),'--root',str(self.root),'--state-dir',str(self.base/'state')])
+        results=json.loads(output.getvalue()); self.assertEqual(code,1)
+        self.assertRegex(results[0]['error'],r'1 distinct changed file\(s\) observed across 3 attempts; snapshot not saved')
+        self.assertNotIn('error',results[1]); self.assertEqual(git(stable,'show',results[1]['ref']+':safe.txt'),b'stable repo')
+        self.assertEqual(pause.call_args_list,[mock.call(k.SNAPSHOT_CHANGE_RETRY_DELAY)]*2)
+        self.assertEqual(len(scanned),4); self.assertEqual(written,[b'stable repo'])
+        self.assertEqual(git(p,'for-each-ref','--format=%(refname)',f'refs/wip/{hashlib.sha256(os.fsencode(str(p.resolve()))).hexdigest()[:12]}/'),b'')
+        unscanned=source.read_bytes()
+        objects=git(p,'cat-file','--batch-all-objects','--batch-check=%(objectname) %(objecttype)')
+        for line in objects.splitlines():
+            oid,kind=line.split()
+            if kind==b'blob': self.assertNotIn(unscanned,git(p,'cat-file','blob',oid.decode()))
+    def test_snapshot_does_not_retry_other_worktree_scan_failures(self):
+        for label,response,error in (
+            ('failed',(2,b'', ''),'secret scan unavailable: worktree scan failed'),
+            ('invalid',(0,b'not json',''),'secret scan unavailable: invalid worktree report'),
+        ):
+            with self.subTest(label=label):
+                p=self.tree('scan-'+label); (p/'safe.txt').write_text('safe')
+                real=k.run; scans=[]
+                def fail_worktree_scan(args,*a,**kw):
+                    if len(args)>1 and args[1]=='dir':
+                        scans.append(args); return response
+                    return real(args,*a,**kw)
+                output=io.StringIO()
+                with mock.patch.object(k,'run',side_effect=fail_worktree_scan), mock.patch.object(k.time,'sleep') as pause, mock.patch('sys.stdout',output):
+                    code=k.main(['snapshot',str(p),'--root',str(self.root),'--state-dir',str(self.base/label)])
+                self.assertEqual(code,1); self.assertEqual(json.loads(output.getvalue())[0]['error'],error)
+                self.assertEqual(len(scans),1); pause.assert_not_called()
+                self.assertEqual(git(p,'for-each-ref','--format=%(refname)','refs/wip/'),b'')
+    def test_snapshot_retries_comparison_and_dry_run_changes(self):
+        for phase in ('initial comparison','before prescan','final comparison'):
+            with self.subTest(phase=phase):
+                p=self.tree('compare-'+phase.replace(' ','-')); source=p/'busy.txt'; source.write_text('original')
+                real_entry=k.work_entry; real_scan=k.prescan_worktree; entries=[]; scans=[]
+                def entry(*args,**kw):
+                    if args[1]=='busy.txt':
+                        entries.append(args[1])
+                        if phase=='initial comparison' and len(entries)==1: source.write_text('a different size')
+                    return real_entry(*args,**kw)
+                def scan(*args,**kw):
+                    if phase=='before prescan' and not scans: source.write_text('a different size')
+                    scans.append(args[1]); result=real_scan(*args,**kw)
+                    if phase=='final comparison' and len(scans)==1: source.write_text('a different size')
+                    return result
+                with mock.patch.object(k,'work_entry',side_effect=entry), mock.patch.object(k,'prescan_worktree',side_effect=scan), mock.patch.object(k.time,'sleep') as pause:
+                    result=k.snapshot(p,dry_run=True)
+                self.assertIn('busy.txt',result['working_changed']); pause.assert_called_once_with(k.SNAPSHOT_CHANGE_RETRY_DELAY)
+                self.assertEqual(git(p,'for-each-ref','--format=%(refname)','refs/wip/'),b'')
     def test_gitleaks_lookup_fallback_and_fail_closed(self):
         with mock.patch.object(k.shutil,'which',return_value=None), mock.patch.object(k.os.path,'isfile',side_effect=lambda p:p=='/opt/homebrew/bin/gitleaks'), mock.patch.object(k.os,'access',return_value=True):
             self.assertEqual(k.gitleaks_executable(),'/opt/homebrew/bin/gitleaks')
