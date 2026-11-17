@@ -341,6 +341,52 @@ class KeeperTests(unittest.TestCase):
         (state/'state.json').write_text(json.dumps(saved))
         k.write_report(k.check(self.root,self.ctx),state,board)
         self.assertIn('변화 없음 8',board.read_text())
+    def aged_owner_report(self,name,ownership):
+        p=self.tree(name); (p/'new.txt').write_text('changed')
+        k.atomic_json(k.metadata(p)/'keeper.json',ownership)
+        report=k.check(self.root,self.ctx); item=next(i for i in report['items'] if i['path']==str(p))
+        state=self.base/('state-'+name); board=self.base/(name+'.md')
+        first=(k.dt.datetime.now(k.dt.timezone.utc)-k.dt.timedelta(days=8)).isoformat()
+        k.atomic_json(state/'state.json',{k.nfc(str(p)):{'fingerprint':k.fingerprint(item),'first_seen':first}})
+        with mock.patch.object(k,'run',side_effect=AssertionError('report must never launch a process')):
+            k.write_report(report,state,board)
+        saved=json.loads((state/'state.json').read_text())[k.nfc(str(p))]
+        self.assertEqual(saved['first_seen'],first); self.assertEqual(item['unchanged_days'],8.0)
+        return p,item,board.read_text()
+    def test_board_future_and_today_owner_deadlines_stay_with_owner(self):
+        for name,owner,delta in (('future-owner','t2pq',9),('today-owner','t10w',0)):
+            with self.subTest(name=name):
+                until=(k.dt.date.today()+k.dt.timedelta(days=delta)).isoformat()
+                p,item,content=self.aged_owner_report(name,{'owner':owner,'until':until})
+                self.assertFalse(item['jake_waiting'])
+                waiting=content.split('## Jake 결정 대기\n',1)[1].split('\n## ',1)[0]
+                held=content.split('## 주인 처리 예정\n',1)[1].split('\n## ',1)[0]
+                self.assertNotIn(str(p),waiting); self.assertIn('- 없음',waiting)
+                label='학익 총괄 (t2pq)' if owner=='t2pq' else owner
+                self.assertIn(f'- {p} — B, 주인 {label}, {until}까지, 변화 없음 8.0일',held)
+                self.assertIn('## Jake 결정 대기\n- 없음\n\n## 주인 처리 예정',content)
+    def test_board_expired_owner_deadline_returns_to_jake(self):
+        yesterday=(k.dt.date.today()-k.dt.timedelta(days=1)).isoformat()
+        p,item,content=self.aged_owner_report('expired-owner',{'owner':'t2pq','until':yesterday})
+        self.assertTrue(item['jake_waiting'])
+        self.assertIn(f'## Jake 결정 대기\n- {p} — B, 변화 없음 8.0일',content)
+        self.assertIn('## 주인 처리 예정\n- 없음',content)
+    def test_board_deadline_without_owner_keeps_jake_waiting(self):
+        until=(k.dt.date.today()+k.dt.timedelta(days=9)).isoformat()
+        p,item,content=self.aged_owner_report('no-owner',{'until':until})
+        self.assertTrue(item['jake_waiting'])
+        self.assertIn(f'## Jake 결정 대기\n- {p} — B, 변화 없음 8.0일',content)
+        self.assertIn('## 주인 처리 예정\n- 없음',content)
+    def test_board_invalid_or_missing_owner_deadline_keeps_jake_waiting(self):
+        for n,until in enumerate(('not-a-date','2026-02-30',None,123,[],{})):
+            with self.subTest(until=until):
+                ownership={'owner':'t2pq'}
+                if until is not None: ownership['until']=until
+                p,item,content=self.aged_owner_report('invalid-until-'+str(n),ownership)
+                self.assertTrue(item['jake_waiting'])
+                waiting=content.split('## Jake 결정 대기\n',1)[1].split('\n## ',1)[0]
+                self.assertIn(str(p),waiting)
+                self.assertIn('## 주인 처리 예정\n- 없음',content)
     def test_board_routes_review_draft_owner_once_and_unowned_to_studio_lead(self):
         reviewed=self.tree('reviewed'); unowned=self.tree('unowned')
         report=k.check(self.root,self.ctx)

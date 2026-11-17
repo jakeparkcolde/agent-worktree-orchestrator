@@ -283,8 +283,8 @@ def write_report(report,state_dir,board):
     state_file=state_dir/'state.json'
     try: state=json.loads(state_file.read_text())
     except (OSError,ValueError): state={}
-    now=dt.datetime.now(dt.timezone.utc); current={}
-    groups=collections.defaultdict(list); excluded=[]
+    now=dt.datetime.now(dt.timezone.utc); today=dt.date.today(); current={}
+    groups=collections.defaultdict(list); excluded=[]; owner_held=[]
     for item in report['items']:
         if item.get('kind')=='symlink':
             excluded.append(item); continue
@@ -293,7 +293,12 @@ def write_report(report,state_dir,board):
             first=old.get('first_seen',now.isoformat()) if old.get('fingerprint')==fp else now.isoformat()
             try: age=(now-dt.datetime.fromisoformat(first)).total_seconds()/86400
             except (ValueError,TypeError): age=0; first=now.isoformat()
-            item['unchanged_days']=round(age,1); item['jake_waiting']=age>7
+            ownership=owner_for(Path(item['path']))
+            try: until=dt.date.fromisoformat(ownership.get('until',''))
+            except (ValueError,TypeError): until=None
+            held=bool(ownership.get('owner') and until is not None and until>=today)
+            item['unchanged_days']=round(age,1); item['jake_waiting']=age>7 and not held
+            if held: owner_held.append((item,ownership['owner'],until))
             current[key]={'fingerprint':fp,'first_seen':first}
         if item['classification']=='C' and not item.get('flags'): continue
         targets={item.get('owner') or STUDIO_LEAD}
@@ -315,6 +320,11 @@ def write_report(report,state_dir,board):
     lines=['# 작업 폴더 현황',f"점검: {report['timestamp']}",'','## Jake 결정 대기']
     waiting=[i for i in report['items'] if i.get('jake_waiting') and i.get('kind')!='symlink']
     lines += [f"- {i['path']} — {i['classification']}, 변화 없음 {i['unchanged_days']}일" for i in waiting] or ['- 없음']
+    lines += ['', '## 주인 처리 예정']
+    for item,owner,until in owner_held:
+        title=f"{OWNER_LABELS[owner]} ({owner})" if owner in OWNER_LABELS else owner
+        lines.append(f"- {item['path']} — {item['classification']}, 주인 {title}, {until.isoformat()}까지, 변화 없음 {item['unchanged_days']}일")
+    if not owner_held: lines.append('- 없음')
     lines += ['', '## 요약', '- '+', '.join(f'{c}: {counts[c]}' for c in 'ABCD'),f"- 내장 여유: {report['free_bytes']/GB:.1f} GB" if report['free_bytes'] is not None else '- 디스크 여유 확인 실패', '', '## 총괄별 확인']
     if not groups: lines.append('- 없음')
     for owner,entries in sorted(groups.items()):
