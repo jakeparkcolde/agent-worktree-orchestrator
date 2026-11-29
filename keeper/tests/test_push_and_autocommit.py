@@ -261,6 +261,38 @@ class RolesTests(unittest.TestCase):
         ok, _ = roles.is_pane_safe_to_send('t_safe', hc_bin='/nonexistent/hc-binary')
         self.assertFalse(ok)
 
+    def test_resolve_overall_lead_falls_back_to_live_overview_label(self):
+        # active.json says t5fk, which is dead/missing, while t5y3 holds live board.view=overview
+        self.hc_cfg_path.write_text(
+            json.dumps(
+                {
+                    'send_log': str(self.send_log),
+                    'panes': {
+                        't5y3': {
+                            'get': {'address': 't5y3', 'state': 'live', 'status': {'state': 'done'}},
+                            'read': '────\n❯\xa0\n────\n',
+                        },
+                    },
+                    'terminals': [
+                        {
+                            'address': 't5y3',
+                            'state': 'live',
+                            'labels': {'board.view': 'overview'},
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding='utf-8',
+        )
+        # Without hc_bin: static active.json resolution preserved
+        self.assertEqual(roles.resolve_overall_lead(active_path=self.active_path), 't5fk')
+        # With hc_bin: falls back to live board.view=overview pane t5y3
+        self.assertEqual(
+            roles.resolve_overall_lead(active_path=self.active_path, hc_bin=self.hc_bin),
+            't5y3',
+        )
+
 
 class PushMonitorTests(unittest.TestCase):
     def setUp(self):

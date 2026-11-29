@@ -591,7 +591,7 @@ def run_push_check(
         elif dry_run:
             notify_status = 'dry-run'
         else:
-            target = roles.resolve_overall_lead(active_path=active_path)
+            target = roles.resolve_overall_lead(active_path=active_path, hc_bin=hc_bin)
             notify_target = target
             if not target:
                 notify_status = 'deferred'

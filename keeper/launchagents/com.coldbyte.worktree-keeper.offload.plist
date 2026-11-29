@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.coldbyte.worktree-keeper.offload</string>
+<key>ProgramArguments</key><array><string>/Users/koldeumaegmini/.local/bin/hc</string><string>run</string><string>--bg</string><string>--no-parent</string><string>--no-notify</string><string>--rm</string><string>--cwd</string><string>/Users/koldeumaegmini/agent-worktree-orchestrator</string><string>--name</string><string>keeper-offload</string><string>--</string><string>/bin/zsh</string><string>-c</string><string>/usr/bin/nice -n 10 /usr/bin/python3 /Users/koldeumaegmini/agent-worktree-orchestrator/keeper/keeper.py offload --apply &gt;&gt; /Users/koldeumaegmini/.local/state/worktree-keeper/offload.log 2&gt;&gt; /Users/koldeumaegmini/.local/state/worktree-keeper/offload-error.log</string></array>
+<key>StartCalendarInterval</key><dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>5</integer><key>Minute</key><integer>30</integer></dict>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>/Users/koldeumaegmini/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+<key>StandardOutPath</key><string>/Users/koldeumaegmini/.local/state/worktree-keeper/offload-dispatch.log</string>
+<key>StandardErrorPath</key><string>/Users/koldeumaegmini/.local/state/worktree-keeper/offload-dispatch-error.log</string>
+</dict></plist>

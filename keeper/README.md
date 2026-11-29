@@ -36,7 +36,12 @@
 - `python3 keeper/keeper.py auto-commit [--root <dir>] [--state-dir <dir>] [--active-json <file>] [--nudge-hours 24] [--autosave-hours 72] [--dry-run] [--nudge] [--apply]`: 3단계 자율 유휴 커밋 안전 엔진. 유효 Git 메타데이터·`lsof +D` 비어 있음·활성 Herdr cwd 부재를 모두 확인한 뒤, Tier 2(24~72h)는 `--nudge` 시 소유자에게 24시간 1회 안내, Tier 3(72h+ 또는 소유자 미해석/종료 + 24h+)는 `--apply` 시 임시 `GIT_INDEX_FILE` + `gitleaks` 검사로 워킹 트리·인덱스·`HEAD`·`main`을 건드리지 않고 `refs/heads/wip/auto-save/<slug>-<YYYYMMDD>`에 격리 체크포인트(최신 7개 유지)를 저장한다.
 - **`origin/main` 추적 behind 점검**: `classify()`는 브랜치의 `@{upstream}`이 `origin/main`이고 `refs/remotes/origin/main`이 존재하면 로컬 `main` 대신 `origin/main` 대비 `behind`를 계산하고 `behind_ref: "origin/main"`을 기록해 로컬 `main` 선행으로 인한 오탐을 방지한다. 그 외에는 기존 로컬 `main` 비교(`behind_ref: "main"`)를 유지한다.
 - **`snapshot.log` 자동 로테이션**: `snapshot`(비-dry-run) 완료 후 `mybook_lifecycle.rotate_log()`로 `<state-dir>/snapshot.log`가 20MB 이상이면 `.YYYYMMDD-HHMMSS.gz`로 압축·검증 후 inode를 유지한 채 in-place truncate하고 최신 14개 아카이브만 보존한다(로그 파일 부재 시 안전 무시).
-- **동적 총괄 해석 (`roles.py` / `active.json`)**: `write_report(..., active_path=...)`와 `check --active-json <file>`은 기존 `STUDIO_LEAD`/`CONTENT_LEAD`/`OWNER_LABELS` 기본값과 하위 호환을 유지하면서, 표준 역할 키(`overall-lead`, `worktree-lead`, `content-lead` 등) 또는 지정한 `active.json`을 통해 현재 활성 터미널 주소와 한글 역할명을 동적으로 해석한다.
+- **동적 총괄 해석 (`roles.py` / `active.json`)**: `write_report(..., active_path=...)`와 `check --active-json <file>`은 기존 `STUDIO_LEAD`/`CONTENT_LEAD`/`OWNER_LABELS` 기본값과 하위 호환을 유지하면서, 표준 역할 키(`overall-lead`, `worktree-lead`, `content-lead` 등) 또는 지정한 `active.json`을 통해 현재 활성 터미널 주소와 한글 역할명을 동적으로 해석한다. `resolve_overall_lead(..., hc_bin=...)`는 `active.json` 주소가 종료된 경우 Herdr의 `board.view=overview` 라이브 창으로 자동 폴백한다.
+- **정기 LaunchAgent 4종 (`launchagents/`)**:
+  - `com.coldbyte.worktree-keeper.auto-commit.plist` (매일 04:00 KST): `auto-commit --nudge --apply`
+  - `com.coldbyte.worktree-keeper.mirror.plist` (매일 05:00 KST): `hc run --bg --no-parent --no-notify --rm` 경유 GUI Herdr 컨텍스트에서 `mirror --apply --verify`
+  - `com.coldbyte.worktree-keeper.offload.plist` (매주 일요일 05:30 KST): `hc run --bg --no-parent --no-notify --rm` 경유 GUI Herdr 컨텍스트에서 `offload --apply`
+  - `com.coldbyte.worktree-keeper.push-check.plist` (매일 09:00 KST): `push-check --notify`
 
 ## 현재 제한
 

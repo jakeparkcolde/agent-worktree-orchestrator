@@ -314,10 +314,62 @@ def resolve_owner(
     }
 
 
-def resolve_overall_lead(active_path: Path | str = DEFAULT_ACTIVE_JSON) -> str | None:
-    """Resolve the current live address for overall-lead (t55k)."""
+def _hc_is_live(address: str, hc_bin: Any) -> bool:
+    prefix = _cmd_prefix(hc_bin)
+    code, out, _ = _run_cmd([*prefix, 'get', address, '--json'], timeout=15)
+    if code != 0:
+        return False
+    try:
+        info = json.loads(out.decode('utf-8', 'replace'))
+    except (ValueError, TypeError):
+        return False
+    return isinstance(info, dict) and info.get('state') == 'live'
+
+
+def _resolve_live_overview_pane(hc_bin: Any) -> str | None:
+    """Resolve the current live overall-lead pane via Herdr's board.view=overview label."""
+    prefix = _cmd_prefix(hc_bin)
+    code, out, _ = _run_cmd([*prefix, 'ls', '--json', '--label', 'board.view=overview'], timeout=15)
+    if code != 0:
+        return None
+    try:
+        data = json.loads(out.decode('utf-8', 'replace'))
+    except (ValueError, TypeError):
+        return None
+    terminals = data.get('terminals', []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    for item in terminals:
+        if not isinstance(item, dict):
+            continue
+        if item.get('state') != 'live':
+            continue
+        labels = item.get('labels')
+        if isinstance(labels, dict) and labels and labels.get('board.view') not in (None, 'overview'):
+            continue
+        addr = item.get('address')
+        if isinstance(addr, str) and addr.strip():
+            return addr.strip()
+    return None
+
+
+def resolve_overall_lead(
+    active_path: Path | str = DEFAULT_ACTIVE_JSON,
+    hc_bin: Any = None,
+) -> str | None:
+    """Resolve the current live address for overall-lead.
+
+    Prefers active.json when live; if hc_bin is provided and the active.json
+    address is missing or no longer live (e.g. after handover), falls back to
+    the live Herdr pane carrying `board.view=overview`.
+    """
     info = resolve_owner('overall-lead', active_path=active_path)
-    return info['address'] if info.get('resolved') else None
+    addr = info['address'] if info.get('resolved') else None
+    if hc_bin is not None:
+        if addr and _hc_is_live(addr, hc_bin):
+            return addr
+        live_overview = _resolve_live_overview_pane(hc_bin)
+        if live_overview:
+            return live_overview
+    return addr
 
 
 def is_pane_safe_to_send(address: str, hc_bin: Any = 'hc') -> tuple[bool, str]:
