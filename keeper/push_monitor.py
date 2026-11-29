@@ -127,6 +127,10 @@ def _has_origin_main(repo: Path) -> bool:
     return code == 0
 
 
+def _valid_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
 def _classify_repo(
     repo: Path,
     policy: dict[str, Any],
@@ -162,13 +166,13 @@ def _classify_repo(
     is_core = repo.name in core_repos or str(repo) in core_repos or str(repo.resolve()) in core_repos
 
     commit_threshold = (
-        override.get('commit_threshold')
-        if override and isinstance(override.get('commit_threshold'), int)
+        override['commit_threshold']
+        if override and _valid_nonneg_int(override.get('commit_threshold'))
         else (policy['core_commit_threshold'] if is_core else policy['commit_threshold'])
     )
     age_days = (
-        override.get('age_days')
-        if override and isinstance(override.get('age_days'), int)
+        override['age_days']
+        if override and _valid_nonneg_int(override.get('age_days'))
         else policy['age_days']
     )
 
@@ -184,9 +188,25 @@ def _classify_repo(
     }
 
 
+def _resolve_git_dir(repo: Path) -> tuple[str | None, str | None]:
+    """Resolve absolute git dir for a repo or linked worktree without relying on worktree root."""
+    code, gd_out, gd_err = k.git(repo, 'rev-parse', '--path-format=absolute', '--git-dir')
+    if code == 0 and gd_out.strip():
+        return os.fsdecode(gd_out.strip()), None
+    code, gd_out, gd_err = k.git(repo, 'rev-parse', '--git-dir')
+    if code != 0 or not gd_out.strip():
+        return None, f'git rev-parse --git-dir failed: {gd_err or code}'
+    raw = os.fsdecode(gd_out.strip())
+    p = Path(raw)
+    if not p.is_absolute():
+        p = repo / p
+    return os.path.abspath(str(p)), None
+
+
 def _scan_unpushed_commits(repo: Path) -> dict[str, Any]:
     """Run local-only diff/blob/env/gitleaks pre-scan on origin/main..HEAD."""
     rev_range = f'{ORIGIN_MAIN_REF}..HEAD'
+    diff_range = f'{ORIGIN_MAIN_REF}...HEAD'
     touched_paths: set[str] = set()
     oversized: list[dict[str, Any]] = []
     forbidden_env: list[str] = []
@@ -194,8 +214,8 @@ def _scan_unpushed_commits(repo: Path) -> dict[str, Any]:
     scan_error: str | None = None
     scanner_missing = False
 
-    # 1. Diff file names in origin/main..HEAD
-    code, diff_out, diff_err = k.git(repo, 'diff', '--name-only', '-z', rev_range, timeout=120)
+    # 1. Diff file names introduced on HEAD since merge-base with origin/main (three-dot)
+    code, diff_out, diff_err = k.git(repo, 'diff', '--name-only', '-z', diff_range, timeout=120)
     if code != 0:
         return {
             'oversized': [],
@@ -248,7 +268,24 @@ def _scan_unpushed_commits(repo: Path) -> dict[str, Any]:
             }
         for line in sz_out.splitlines():
             bits = line.split()
-            if len(bits) == 3 and bits[1] == b'blob' and bits[2].isdigit():
+            if len(bits) >= 2 and bits[1] == b'missing':
+                missing_oid = bits[0].decode('ascii', 'replace')
+                return {
+                    'oversized': [],
+                    'forbidden_env': [],
+                    'gitleaks_findings': [],
+                    'scan_error': f'git cat-file object missing: {missing_oid}',
+                    'scanner_missing': False,
+                }
+            if len(bits) != 3 or not bits[2].isdigit():
+                return {
+                    'oversized': [],
+                    'forbidden_env': [],
+                    'gitleaks_findings': [],
+                    'scan_error': f'git cat-file unexpected output: {line.decode("ascii", "replace")}',
+                    'scanner_missing': False,
+                }
+            if bits[1] == b'blob':
                 oid = bits[0].decode('ascii', 'replace')
                 size = int(bits[2])
                 if size > k.MAX_FILE:
@@ -258,7 +295,8 @@ def _scan_unpushed_commits(repo: Path) -> dict[str, Any]:
         if is_forbidden_env(rel):
             forbidden_env.append(k.nfc(rel))
 
-    # 3. Run gitleaks fail-closed on origin/main..HEAD
+    # 3. Run gitleaks fail-closed on origin/main..HEAD via isolated empty target dir + GIT_DIR
+    #    so a target repo's .gitleaks.toml can NEVER override gitleaks default rules.
     try:
         executable = k.gitleaks_executable()
     except RuntimeError as e:
@@ -272,10 +310,23 @@ def _scan_unpushed_commits(repo: Path) -> dict[str, Any]:
             'scanner_missing': scanner_missing,
         }
 
-    with tempfile.TemporaryDirectory(prefix='keeper-push-scan-') as ign:
+    git_dir, gd_err = _resolve_git_dir(repo)
+    if not git_dir:
+        return {
+            'oversized': oversized,
+            'forbidden_env': forbidden_env,
+            'gitleaks_findings': [],
+            'scan_error': gd_err or 'git dir unavailable',
+            'scanner_missing': False,
+        }
+
+    with tempfile.TemporaryDirectory(prefix='keeper-push-scan-') as empty_dir, \
+            tempfile.TemporaryDirectory(prefix='keeper-push-ign-') as ign:
         scan_env = os.environ.copy()
-        for key in ('GITLEAKS_CONFIG', 'GITLEAKS_CONFIG_TOML'):
+        for key in ('GITLEAKS_CONFIG', 'GITLEAKS_CONFIG_TOML', 'GIT_WORK_TREE', 'GIT_COMMON_DIR'):
             scan_env.pop(key, None)
+        scan_env['GIT_DIR'] = git_dir
+        scan_env['GIT_OPTIONAL_LOCKS'] = '0'
         scan_env['GOMAXPROCS'] = '4'
         code, out, err = k.run(
             [
@@ -291,8 +342,10 @@ def _scan_unpushed_commits(repo: Path) -> dict[str, Any]:
                 '--gitleaks-ignore-path',
                 ign,
                 '--ignore-gitleaks-allow',
-                str(repo),
+                '--',
+                empty_dir,
             ],
+            cwd=empty_dir,
             env=scan_env,
             timeout=600,
         )

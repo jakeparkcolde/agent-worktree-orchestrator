@@ -10,6 +10,7 @@ import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -450,35 +451,56 @@ def _check_lsof(path: Path, is_dir: bool, timeout: float = TCC_TIMEOUT) -> tuple
     return False, 'in_use_or_lsof_error'
 
 
-def _scan_item_stats(item: Path) -> tuple[float, int, int, list[str]]:
-    """Return (newest_mtime, file_count, total_bytes, skipped_symlinks) without following symlinks."""
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _dir_is_non_empty(path: Path) -> bool:
+    try:
+        next(path.iterdir())
+        return True
+    except StopIteration:
+        return False
+
+
+def _scan_item_stats(item: Path) -> tuple[float, int, int, list[str], list[str]]:
+    """Return (newest_mtime, file_count, total_bytes, skipped_symlinks, special_entries) without following symlinks."""
     st = os.lstat(item)
-    if not item.is_dir():
-        return st.st_mtime, 1, st.st_size, []
+    if stat.S_ISLNK(st.st_mode):
+        return st.st_mtime, 0, 0, [item.name], []
+    if not stat.S_ISDIR(st.st_mode):
+        if stat.S_ISREG(st.st_mode):
+            return st.st_mtime, 1, st.st_size, [], []
+        return st.st_mtime, 0, 0, [], [item.name]
 
     newest: float | None = None
     file_count = 0
     total_bytes = 0
     skipped_symlinks: list[str] = []
+    special_entries: list[str] = []
 
-    for dirpath, dirnames, filenames in os.walk(item, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(item, followlinks=False, onerror=_raise_walk_error):
         dp = Path(dirpath)
         keep_dirs: list[str] = []
         for dname in dirnames:
             dpath = dp / dname
-            if dpath.is_symlink():
+            dst = os.lstat(dpath)
+            if stat.S_ISLNK(dst.st_mode):
                 skipped_symlinks.append(str(dpath.relative_to(item)))
-            else:
+            elif stat.S_ISDIR(dst.st_mode):
                 keep_dirs.append(dname)
+            else:
+                special_entries.append(str(dpath.relative_to(item)))
         dirnames[:] = keep_dirs
 
         for fname in filenames:
             fpath = dp / fname
-            if fpath.is_symlink():
+            fst = os.lstat(fpath)
+            if stat.S_ISLNK(fst.st_mode):
                 skipped_symlinks.append(str(fpath.relative_to(item)))
                 continue
-            fst = os.lstat(fpath)
-            if not os.path.isfile(fpath):
+            if not stat.S_ISREG(fst.st_mode):
+                special_entries.append(str(fpath.relative_to(item)))
                 continue
             file_count += 1
             total_bytes += fst.st_size
@@ -487,7 +509,7 @@ def _scan_item_stats(item: Path) -> tuple[float, int, int, list[str]]:
 
     if newest is None:
         newest = st.st_mtime
-    return newest, file_count, total_bytes, skipped_symlinks
+    return newest, file_count, total_bytes, skipped_symlinks, special_entries
 
 
 def _discover_category_items(category: str, root: Path) -> tuple[list[tuple[Path, Path]], list[dict]]:
@@ -523,6 +545,40 @@ def _discover_category_items(category: str, root: Path) -> tuple[list[tuple[Path
                     continue
                 if fname.endswith('.jsonl') and fpath.is_file():
                     items.append((fpath, fpath.relative_to(root)))
+        return items, skipped
+
+    if category == 'codex-sessions':
+        for entry in sorted(root.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink():
+                skipped.append({'path': str(entry), 'skipped_reason': 'symlink'})
+                continue
+            if entry.is_dir() and re.fullmatch(r'\d{4}', entry.name):
+                try:
+                    month_entries = sorted(entry.iterdir(), key=lambda p: p.name)
+                except OSError as exc:
+                    skipped.append({'path': str(entry), 'skipped_reason': 'scan_error', 'error': str(exc)})
+                    continue
+                for month_entry in month_entries:
+                    if month_entry.is_symlink():
+                        skipped.append({'path': str(month_entry), 'skipped_reason': 'symlink'})
+                        continue
+                    if month_entry.is_dir() and re.fullmatch(r'\d{2}', month_entry.name):
+                        try:
+                            day_entries = sorted(month_entry.iterdir(), key=lambda p: p.name)
+                        except OSError as exc:
+                            skipped.append({'path': str(month_entry), 'skipped_reason': 'scan_error', 'error': str(exc)})
+                            continue
+                        for day_entry in day_entries:
+                            if day_entry.is_symlink():
+                                skipped.append({'path': str(day_entry), 'skipped_reason': 'symlink'})
+                                continue
+                            if day_entry.is_dir() or day_entry.is_file():
+                                items.append((day_entry, day_entry.relative_to(root)))
+                    elif month_entry.is_dir() or month_entry.is_file():
+                        items.append((month_entry, month_entry.relative_to(root)))
+                continue
+            if entry.is_dir() or entry.is_file():
+                items.append((entry, Path(entry.name)))
         return items, skipped
 
     for entry in sorted(root.iterdir(), key=lambda p: p.name):
@@ -567,17 +623,21 @@ def _dest_exists_non_empty(dest: Path) -> bool:
 
 
 def _copy_item_preserving_metadata(src: Path, dst: Path) -> list[str]:
-    """Copy file or directory tree preserving metadata; skip symlinks. Returns skipped symlinks."""
-    skipped_symlinks: list[str] = []
-    if not src.is_dir():
+    """Copy file or directory tree preserving metadata; refuse symlinks or special files."""
+    st = os.lstat(src)
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f'contains_symlink_or_special: {src}')
+    if not stat.S_ISDIR(st.st_mode):
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'contains_symlink_or_special: {src}')
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst, follow_symlinks=False)
-        return skipped_symlinks
+        return []
 
     dst.mkdir(parents=True, exist_ok=True)
     dir_pairs: list[tuple[Path, Path]] = [(src, dst)]
 
-    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False, onerror=_raise_walk_error):
         sp = Path(dirpath)
         rel = sp.relative_to(src)
         dp = dst if rel == Path('.') else dst / rel
@@ -586,22 +646,20 @@ def _copy_item_preserving_metadata(src: Path, dst: Path) -> list[str]:
         keep_dirs: list[str] = []
         for dname in dirnames:
             child_s = sp / dname
-            if child_s.is_symlink():
-                skipped_symlinks.append(str(child_s.relative_to(src)))
-            else:
-                keep_dirs.append(dname)
-                child_d = dp / dname
-                child_d.mkdir(parents=True, exist_ok=True)
-                dir_pairs.append((child_s, child_d))
+            cst = os.lstat(child_s)
+            if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+                raise ValueError(f'contains_symlink_or_special: {child_s.relative_to(src)}')
+            keep_dirs.append(dname)
+            child_d = dp / dname
+            child_d.mkdir(parents=True, exist_ok=True)
+            dir_pairs.append((child_s, child_d))
         dirnames[:] = keep_dirs
 
         for fname in filenames:
             sf = sp / fname
-            if sf.is_symlink():
-                skipped_symlinks.append(str(sf.relative_to(src)))
-                continue
-            if not sf.is_file():
-                continue
+            fst = os.lstat(sf)
+            if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                raise ValueError(f'contains_symlink_or_special: {sf.relative_to(src)}')
             shutil.copy2(sf, dp / fname, follow_symlinks=False)
 
     # Restore directory timestamps bottom-up while keeping directories writable for SHA256SUMS.
@@ -612,22 +670,33 @@ def _copy_item_preserving_metadata(src: Path, dst: Path) -> list[str]:
         except OSError:
             pass
 
-    return skipped_symlinks
+    return []
 
 
 def _hash_tree(root: Path, is_dir: bool, exclude_root_name: str | None = None) -> dict[str, tuple[int, str]]:
-    """Compute {rel_posix: (bytes, sha256)} for all non-symlink regular files."""
+    """Compute {rel_posix: (bytes, sha256)} for all regular files; fail on symlinks, special files, or walk errors."""
     if not is_dir:
+        st = os.lstat(root)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f'contains_symlink_or_special: {root.name}')
         return {root.name: _sha256_file(root)}
 
     hashes: dict[str, tuple[int, str]] = {}
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_raise_walk_error):
         dp = Path(dirpath)
-        dirnames[:] = [d for d in sorted(dirnames) if not (dp / d).is_symlink()]
+        keep_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            dpath = dp / dname
+            dst = os.lstat(dpath)
+            if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+                raise ValueError(f'contains_symlink_or_special: {dpath.relative_to(root).as_posix()}')
+            keep_dirs.append(dname)
+        dirnames[:] = keep_dirs
         for fname in sorted(filenames):
             fpath = dp / fname
-            if fpath.is_symlink() or not fpath.is_file():
-                continue
+            fst = os.lstat(fpath)
+            if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+                raise ValueError(f'contains_symlink_or_special: {fpath.relative_to(root).as_posix()}')
             rel_posix = fpath.relative_to(root).as_posix()
             if exclude_root_name and rel_posix == exclude_root_name:
                 continue
@@ -692,7 +761,7 @@ def _inspect_hf_link_plan(hf_path: Path, mount: Path) -> dict:
         return plan
 
     plan['exists'] = True
-    _, file_count, total_bytes, _ = _scan_item_stats(hf_path)
+    _, file_count, total_bytes, _, _ = _scan_item_stats(hf_path)
     plan['files'] = file_count
     plan['bytes'] = total_bytes
     plan['gib'] = round(total_bytes / GIB, 4)
@@ -726,6 +795,8 @@ def run_offload(
     lsof_check: bool = True,
 ) -> dict:
     """Plan or execute zero-data-loss cold-data offload to My Book Studio-Archive."""
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+        raise ValueError(f'days must be >= 1, got {days!r}')
     mount_path = Path(mount)
     state_path = Path(state_dir)
     effective_apply = bool(apply and not dry_run)
@@ -804,8 +875,26 @@ def run_offload(
                 cat_info['skipped'].append({'path': str(item), 'skipped_reason': 'active_id'})
                 continue
 
-            is_dir = item.is_dir()
-            newest_mtime, file_count, total_bytes, skipped_symlinks = _scan_item_stats(item)
+            try:
+                is_dir = item.is_dir()
+                newest_mtime, file_count, total_bytes, skipped_symlinks, special_entries = _scan_item_stats(item)
+            except OSError as exc:
+                cat_info['skipped'].append({
+                    'path': str(item),
+                    'skipped_reason': 'scan_error',
+                    'error': str(exc),
+                })
+                continue
+
+            if skipped_symlinks or special_entries:
+                cat_info['skipped'].append({
+                    'path': str(item),
+                    'skipped_reason': 'contains_symlink_or_special',
+                    'skipped_symlinks': skipped_symlinks,
+                    'special_entries': special_entries,
+                })
+                continue
+
             age_days = (now_ts - newest_mtime) / 86400.0
             if age_days < days:
                 cat_info['skipped'].append({
@@ -861,9 +950,27 @@ def run_offload(
             cat_info['eligible_bytes'] += total_bytes
 
             try:
+                if is_dir and file_count == 0 and _dir_is_non_empty(item):
+                    cat_info['failed'].append({
+                        **candidate_rec,
+                        'error': 'empty_hash_for_non_empty_dir',
+                        'source_removed': False,
+                    })
+                    result['ok'] = False
+                    continue
+
                 _copy_item_preserving_metadata(item, dest)
                 src_hashes = _hash_tree(item, is_dir=is_dir)
                 dst_hashes = _hash_tree(dest, is_dir=is_dir)
+
+                if is_dir and (file_count == 0 or not src_hashes) and _dir_is_non_empty(item):
+                    cat_info['failed'].append({
+                        **candidate_rec,
+                        'error': 'empty_hash_for_non_empty_dir',
+                        'source_removed': False,
+                    })
+                    result['ok'] = False
+                    continue
 
                 src_bytes = sum(sz for sz, _ in src_hashes.values())
                 dst_bytes = sum(sz for sz, _ in dst_hashes.values())
@@ -961,6 +1068,8 @@ def rotate_log(
     now: dt.datetime | None = None,
 ) -> dict:
     """Compress log to .<YYYYMMDD-HHMMSS>.gz, verify, truncate in-place, and prune old archives."""
+    if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
+        raise ValueError(f'keep must be >= 1, got {keep!r}')
     path = Path(log_path)
     if path.is_symlink() or not path.exists() or not path.is_file():
         return {
@@ -989,18 +1098,20 @@ def rotate_log(
         suffix_idx += 1
 
     fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.gz.tmp', dir=str(path.parent))
-    os.close(fd)
     tmp_path = Path(tmp_name)
     copied_bytes = 0
 
     try:
-        with path.open('rb') as src_f, gzip.open(tmp_path, 'wb') as gz_f:
-            while True:
-                chunk = src_f.read(_HASH_CHUNK)
-                if not chunk:
-                    break
-                copied_bytes += len(chunk)
-                gz_f.write(chunk)
+        with os.fdopen(fd, 'wb') as raw_f, path.open('rb') as src_f:
+            with gzip.GzipFile(filename='', mode='wb', fileobj=raw_f) as gz_f:
+                while True:
+                    chunk = src_f.read(_HASH_CHUNK)
+                    if not chunk:
+                        break
+                    copied_bytes += len(chunk)
+                    gz_f.write(chunk)
+            raw_f.flush()
+            os.fsync(raw_f.fileno())
         os.replace(tmp_path, archive)
     except Exception as exc:
         try:
@@ -1026,6 +1137,8 @@ def rotate_log(
             'inode': st.st_ino,
         }
 
+    compressed_bytes = archive.stat().st_size
+
     # Truncate in-place to preserve inode for open launchd stdout redirection.
     with path.open('r+b') as f:
         f.truncate(0)
@@ -1039,8 +1152,8 @@ def rotate_log(
     )
 
     pruned: list[str] = []
-    if keep >= 0 and len(archives) > keep:
-        to_prune = archives[:-keep] if keep > 0 else archives
+    if len(archives) > keep:
+        to_prune = archives[:-keep]
         for old_arc in to_prune:
             old_arc.unlink()
             pruned.append(str(old_arc))
@@ -1054,7 +1167,7 @@ def rotate_log(
         'path': str(path),
         'archive': str(archive),
         'original_bytes': copied_bytes,
-        'compressed_bytes': archive.stat().st_size,
+        'compressed_bytes': compressed_bytes,
         'inode': new_st.st_ino,
         'inode_preserved': new_st.st_ino == st.st_ino,
         'pruned': pruned,

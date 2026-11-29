@@ -1080,7 +1080,7 @@ def main(argv=None):
             if a.active_json is not None: kwargs['active_path']=a.active_json
             result=ac.run_auto_commit(**kwargs)
             print(json.dumps(result,ensure_ascii=False,indent=2))
-            return 1 if any(r.get('status') in ('error','nudge-error') for r in result.get('results',[])) else 0
+            return 1 if any(r.get('status') in ('error','nudge-error','scan-unavailable') for r in result.get('results',[])) else 0
         excludes=snapshot_excludes(a.state_dir/'config.json')
         paths=[Path(x) for x in a.paths] if a.paths else inventory(a.root)+moved_roots()+primary_roots(a.state_dir/'config.json')
         if not a.paths:

@@ -64,15 +64,20 @@ def _kst_date_from_ts(ts: float) -> dt.date:
 
 
 def sanitize_slug(repo_name: str, worktree_name: str) -> str:
-    """Build a git-ref-safe slug `<repo>__<worktree>`."""
+    """Build a git-ref-safe slug `<repo>__<worktree>` without non-ASCII collisions."""
     raw = f'{repo_name}__{worktree_name}'
+    has_non_ascii = any(ord(ch) > 127 for ch in raw)
     cleaned = re.sub(r'[^A-Za-z0-9._-]+', '-', raw)
     cleaned = re.sub(r'-{2,}', '-', cleaned)
     cleaned = re.sub(r'\.{2,}', '.', cleaned)
     cleaned = cleaned.strip('.-')
     if cleaned.endswith('.lock'):
         cleaned = cleaned[:-5].rstrip('.-')
-    return cleaned or 'worktree'
+    if has_non_ascii or not cleaned:
+        short_hash = hashlib.sha256(raw.encode('utf-8')).hexdigest()[:6]
+        base = cleaned or 'worktree'
+        return f'{base}-{short_hash}'
+    return cleaned
 
 
 def _parse_porcelain_z(raw: bytes) -> list[tuple[str, str]]:
@@ -211,7 +216,7 @@ def _cwd_inside_worktree(wt: Path, live_cwds: list[str]) -> bool:
 
 
 def _is_terminal_dead(address: str, hc_bin: Any = 'hc') -> bool:
-    """Return True if `hc get <addr> --json` confirms terminal is missing or not live."""
+    """Return True ONLY when `hc get <addr> --json` confirms not_found or state != 'live'."""
     prefix = roles._cmd_prefix(hc_bin)
     code, out, _ = roles._run_cmd([*prefix, 'get', address, '--json'], timeout=15)
     if code == 125:
@@ -225,14 +230,18 @@ def _is_terminal_dead(address: str, hc_bin: Any = 'hc') -> bool:
                     return True
         except (ValueError, TypeError):
             pass
-        return True
+        # Arbitrary non-zero exit without explicit not_found: fail safe (NOT dead)
+        return False
     try:
         info = json.loads(out.decode('utf-8', 'replace'))
     except (ValueError, TypeError):
         return False
     if not isinstance(info, dict):
         return False
-    return info.get('state') != 'live'
+    state = info.get('state')
+    if not isinstance(state, str):
+        return False
+    return state != 'live'
 
 
 def _validate_worktree_metadata(wt: Path, shared_meta: set[str]) -> tuple[bool, str]:
@@ -264,6 +273,20 @@ def _resolve_repo_name(wt: Path) -> str:
         if primary.name:
             return primary.name
     return wt.parent.name or 'repo'
+
+
+def _checked_out_branch_refs(wt: Path) -> set[str]:
+    """Return all checked-out branch refs (`refs/heads/...`) across all worktrees of the repo."""
+    code, listing, err = k.git(wt, 'worktree', 'list', '--porcelain', '-z')
+    if code != 0:
+        raise RuntimeError(f'git worktree list failed: {err or code}')
+    checked_out: set[str] = set()
+    for token in listing.split(b'\0'):
+        if token.startswith(b'branch '):
+            ref_name = os.fsdecode(token[7:]).strip()
+            if ref_name:
+                checked_out.add(ref_name)
+    return checked_out
 
 
 def _latest_autosave_ref(wt: Path, slug: str) -> tuple[str, str, str] | None:
@@ -525,6 +548,18 @@ def create_isolated_autosave_commit(
             return {'status': 'error', 'error': 'write-tree failed: ' + err}
         tree_oid = tree_raw.decode('ascii').strip()
 
+        if head is None:
+            code_ls, idx_files, err_ls = k.git(wt, 'ls-files', '-z', env=idx_env, timeout=120)
+            if code_ls != 0:
+                return {'status': 'error', 'error': 'ls-files temp index failed: ' + err_ls}
+            if not idx_files.strip(b'\0'):
+                return {
+                    'status': 'no-eligible-changes',
+                    'reason': 'unborn HEAD with empty eligible tree',
+                    'tree': tree_oid,
+                    'skipped': skipped,
+                }
+
         if head_tree and tree_oid == head_tree:
             return {
                 'status': 'unchanged',
@@ -569,6 +604,20 @@ def create_isolated_autosave_commit(
         if k.git(wt, 'check-ref-format', ref)[0] != 0:
             return {'status': 'error', 'error': f'invalid autosave ref format: {ref}'}
 
+        # Never mutate a ref currently checked out in ANY worktree
+        try:
+            checked_out_refs = _checked_out_branch_refs(wt)
+        except RuntimeError as e:
+            return {'status': 'error', 'error': str(e)}
+        if ref in checked_out_refs:
+            return {
+                'status': 'skipped-checked-out-autosave-ref',
+                'reason': f'autosave ref is currently checked out: {ref}',
+                'ref': ref,
+                'tree': tree_oid,
+                'skipped': skipped,
+            }
+
         commit_msg = f'wip(auto-save): idle safety checkpoint ({wt.name}, {today_iso})'
         commit_args = ['-c', 'core.hooksPath=/dev/null', 'commit-tree', tree_oid]
         if parent:
@@ -592,6 +641,10 @@ def create_isolated_autosave_commit(
         code, refs_raw, err = k.git(wt, 'for-each-ref', '--format=%(refname) %(objectname)', AUTOSAVE_REF_PREFIX)
         pruned: list[str] = []
         if code == 0:
+            try:
+                prune_checked_out: set[str] | None = _checked_out_branch_refs(wt)
+            except RuntimeError:
+                prune_checked_out = None
             pattern = re.compile(re.escape(prefix) + r'\d{8}$')
             records = sorted(
                 (line.split()[0], line.split()[1])
@@ -601,6 +654,8 @@ def create_isolated_autosave_commit(
             expired = records[:-MAX_AUTOSAVE_REFS] if len(records) > MAX_AUTOSAVE_REFS else []
             for old_ref, old_oid in expired:
                 if not old_ref.startswith(AUTOSAVE_REF_PREFIX):
+                    continue
+                if prune_checked_out is None or old_ref in prune_checked_out:
                     continue
                 p_code, _, _ = k.git(
                     wt, '-c', 'core.hooksPath=/dev/null',

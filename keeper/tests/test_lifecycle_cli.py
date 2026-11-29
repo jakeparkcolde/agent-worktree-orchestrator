@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import datetime as dt
 import gzip
 import io
@@ -493,6 +495,27 @@ class LifecycleCliIntegrationTests(unittest.TestCase):
         compat_text = board_compat.read_text(encoding='utf-8')
         self.assertIn('### 스튜디오 총괄 (t2py)', compat_text)
         self.assertIn('### 학익 총괄 (t2pq)', compat_text)
+
+    def test_auto_commit_cli_returns_nonzero_on_scan_unavailable_or_error(self):
+        for bad_status in ('scan-unavailable', 'error'):
+            out = io.StringIO()
+            fake_result = {
+                'timestamp': '2026-11-30T00:00:00+00:00',
+                'dry_run': False,
+                'apply': True,
+                'nudge': False,
+                'counts': {bad_status: 1},
+                'results': [{'path': '/tmp/wt', 'name': 'wt', 'tier': 3, 'status': bad_status}],
+            }
+            with mock.patch.object(ac, 'run_auto_commit', return_value=fake_result), \
+                    mock.patch('sys.stdout', out):
+                rc = k.main([
+                    'auto-commit',
+                    '--apply',
+                    '--root', str(self.root),
+                    '--state-dir', str(self.state_dir),
+                ])
+            self.assertEqual(rc, 1, f'expected rc=1 for status={bad_status}')
 
 
 if __name__ == '__main__':

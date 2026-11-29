@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import datetime as dt
 import gzip
 import hashlib
@@ -585,6 +587,259 @@ class RunOffloadTests(unittest.TestCase):
             self.assertTrue(old_img.is_file())
             self.assertFalse(unmounted.exists())
 
+    def test_apply_skips_dir_with_internal_symlink_or_fifo_without_deleting(self):
+        with tempfile.TemporaryDirectory(prefix='keeper-offload-symlink-fifo-') as tmp:
+            root = Path(tmp)
+            src_root = root / 'codex_sessions'
+            src_root.mkdir()
+            target_file = root / 'outside-secret.txt'
+            target_file.write_text('DO NOT LOSE\n', encoding='utf-8')
+
+            # (a) Directory containing regular file + internal symlink
+            dir_mixed = src_root / 'dir-with-symlink'
+            dir_mixed.mkdir()
+            reg = dir_mixed / 'data.jsonl'
+            reg.write_text('{"keep":true}\n', encoding='utf-8')
+            (dir_mixed / 'link.txt').symlink_to(target_file)
+            old_ts = _set_old(reg, 20)
+            os.utime(dir_mixed, (old_ts, old_ts))
+
+            # (b) Directory containing ONLY a symlink
+            dir_only_link = src_root / 'dir-only-symlink'
+            dir_only_link.mkdir()
+            (dir_only_link / 'only-link').symlink_to(target_file)
+            _set_old(dir_only_link, 20)
+
+            # (c) Directory containing a FIFO special file
+            dir_fifo = src_root / 'dir-with-fifo'
+            dir_fifo.mkdir()
+            f_ok = dir_fifo / 'data.jsonl'
+            f_ok.write_text('{"fifo":true}\n', encoding='utf-8')
+            os.mkfifo(dir_fifo / 'pipe.fifo')
+            ts_fifo = _set_old(f_ok, 20)
+            os.utime(dir_fifo, (ts_fifo, ts_fifo))
+
+            mount = root / 'fake-mybook'
+            mount.mkdir()
+            state = root / 'state'
+
+            res = ml.run_offload(
+                sources={'codex-sessions': src_root},
+                mount=mount,
+                state_dir=state,
+                days=14,
+                dry_run=False,
+                apply=True,
+                require_mount=False,
+                lsof_check=False,
+            )
+
+            self.assertTrue(res['ok'], res)
+            self.assertEqual(res['total_offloaded'], 0)
+            self.assertEqual(res['total_candidates'], 0)
+            skips = {Path(s['path']).name: s['skipped_reason'] for s in res['categories']['codex-sessions']['skipped']}
+            self.assertEqual(skips['dir-with-symlink'], 'contains_symlink_or_special')
+            self.assertEqual(skips['dir-only-symlink'], 'contains_symlink_or_special')
+            self.assertEqual(skips['dir-with-fifo'], 'contains_symlink_or_special')
+
+            # None of the sources were deleted or partially copied
+            self.assertTrue(reg.is_file())
+            self.assertTrue((dir_mixed / 'link.txt').is_symlink())
+            self.assertTrue((dir_only_link / 'only-link').is_symlink())
+            self.assertTrue(f_ok.is_file())
+            self.assertFalse((mount / ml.ARCHIVE_DIR / 'agent-cold').exists())
+
+    def test_unreadable_subdir_os_walk_error_does_not_delete_source(self):
+        with tempfile.TemporaryDirectory(prefix='keeper-offload-walkerr-') as tmp:
+            root = Path(tmp)
+            src_root = root / 'codex_sessions'
+            src_root.mkdir()
+            item_dir = src_root / 'sess-unreadable'
+            bad_sub = item_dir / 'locked-sub'
+            bad_sub.mkdir(parents=True)
+            f_ok = item_dir / 'visible.jsonl'
+            f_ok.write_text('{"ok":1}\n', encoding='utf-8')
+            f_hidden = bad_sub / 'secret-data.jsonl'
+            f_hidden.write_text('{"must_not_lose":1}\n', encoding='utf-8')
+            old_ts = _set_old(f_ok, 25)
+            os.utime(f_hidden, (old_ts, old_ts))
+            os.utime(bad_sub, (old_ts, old_ts))
+            os.utime(item_dir, (old_ts, old_ts))
+
+            real_walk = os.walk
+
+            def walk_with_perm_err(top, topdown=True, onerror=None, followlinks=False):
+                for dirpath, dirnames, filenames in real_walk(
+                    top, topdown=topdown, onerror=onerror, followlinks=followlinks
+                ):
+                    if Path(dirpath) == item_dir and 'locked-sub' in dirnames:
+                        dirnames.remove('locked-sub')
+                        if onerror is not None:
+                            onerror(PermissionError(13, 'Permission denied', str(bad_sub)))
+                    yield dirpath, dirnames, filenames
+
+            mount = root / 'fake-mybook'
+            mount.mkdir()
+            state = root / 'state'
+
+            # 1. During scan in run_offload -> skipped cleanly, source untouched
+            with mock.patch.object(ml.os, 'walk', side_effect=walk_with_perm_err):
+                res = ml.run_offload(
+                    sources={'codex-sessions': src_root},
+                    mount=mount,
+                    state_dir=state,
+                    days=14,
+                    dry_run=False,
+                    apply=True,
+                    require_mount=False,
+                    lsof_check=False,
+                )
+            self.assertEqual(res['total_offloaded'], 0)
+            skips = {Path(s['path']).name: s['skipped_reason'] for s in res['categories']['codex-sessions']['skipped']}
+            self.assertEqual(skips['sess-unreadable'], 'scan_error')
+            self.assertTrue(f_hidden.is_file())
+
+            # 2. Directly verify _copy_item_preserving_metadata and _hash_tree also propagate walk errors
+            with mock.patch.object(ml.os, 'walk', side_effect=walk_with_perm_err):
+                with self.assertRaises(PermissionError):
+                    ml._copy_item_preserving_metadata(item_dir, mount / 'copy-dst')
+                with self.assertRaises(PermissionError):
+                    ml._hash_tree(item_dir, is_dir=True)
+            self.assertTrue(f_hidden.is_file())
+
+    def test_non_empty_dir_with_zero_files_refuses_deletion(self):
+        with tempfile.TemporaryDirectory(prefix='keeper-offload-emptyfiles-') as tmp:
+            root = Path(tmp)
+            src_root = root / 'gemini_brain'
+            item_dir = src_root / 'conv-empty-subdir'
+            (item_dir / 'nested-empty').mkdir(parents=True)
+            old_ts = _set_old(item_dir / 'nested-empty', 25)
+            os.utime(item_dir, (old_ts, old_ts))
+
+            mount = root / 'fake-mybook'
+            mount.mkdir()
+            state = root / 'state'
+
+            res = ml.run_offload(
+                sources={'gemini-brain': src_root},
+                mount=mount,
+                state_dir=state,
+                days=14,
+                dry_run=False,
+                apply=True,
+                require_mount=False,
+                lsof_check=False,
+            )
+            self.assertFalse(res['ok'])
+            self.assertEqual(res['total_offloaded'], 0)
+            self.assertEqual(res['total_failed'], 1)
+            self.assertFalse(res['categories']['gemini-brain']['failed'][0]['source_removed'])
+            self.assertTrue((item_dir / 'nested-empty').is_dir())
+
+    def test_codex_sessions_nested_year_month_day_discovery_and_offload(self):
+        with tempfile.TemporaryDirectory(prefix='keeper-offload-codex-ymd-') as tmp:
+            root = Path(tmp)
+            cs_root = root / 'codex_sessions'
+            old_day = cs_root / '2026' / '11' / '01'
+            new_day = cs_root / '2026' / '11' / '29'
+            old_day.mkdir(parents=True)
+            new_day.mkdir(parents=True)
+
+            old_rollout = old_day / 'rollout-old.jsonl'
+            old_rollout.write_text('{"day":"2026-11-01"}\n', encoding='utf-8')
+            old_ts = _set_old(old_rollout, 25)
+            os.utime(old_day, (old_ts, old_ts))
+
+            new_rollout = new_day / 'rollout-new.jsonl'
+            new_rollout.write_text('{"day":"2026-11-29"}\n', encoding='utf-8')
+            _set_old(new_rollout, 1)
+
+            mount = root / 'fake-mybook'
+            mount.mkdir()
+            state = root / 'state'
+
+            # Dry-run discovers 2026/11/01 as eligible and 2026/11/29 as recent
+            dry = ml.run_offload(
+                sources={'codex-sessions': cs_root},
+                mount=mount,
+                state_dir=state,
+                days=14,
+                dry_run=True,
+                apply=False,
+                require_mount=False,
+                lsof_check=False,
+            )
+            self.assertTrue(dry['ok'])
+            cs_cat = dry['categories']['codex-sessions']
+            self.assertEqual(cs_cat['candidate_count'], 1)
+            self.assertEqual(cs_cat['candidates'][0]['rel_path'], '2026/11/01')
+            recent_paths = [Path(s['path']) for s in cs_cat['skipped'] if s['skipped_reason'] == 'recent']
+            self.assertEqual(recent_paths, [new_day])
+
+            # Apply offloads 2026/11/01 preserving YYYY/MM/DD path, preserves 2026/11/29
+            applied = ml.run_offload(
+                sources={'codex-sessions': cs_root},
+                mount=mount,
+                state_dir=state,
+                days=14,
+                dry_run=False,
+                apply=True,
+                require_mount=False,
+                lsof_check=False,
+            )
+            self.assertTrue(applied['ok'], applied)
+            self.assertEqual(applied['total_offloaded'], 1)
+            offloaded = applied['categories']['codex-sessions']['offloaded'][0]
+            self.assertTrue(offloaded['destination'].endswith('/2026/11/01'))
+            self.assertTrue((Path(offloaded['destination']) / 'rollout-old.jsonl').is_file())
+            self.assertTrue((Path(offloaded['destination']) / 'SHA256SUMS').is_file())
+            self.assertFalse(old_day.exists())
+            self.assertTrue(new_rollout.is_file())
+
+    def test_offload_rejects_invalid_days_and_survives_transient_disappearing_item(self):
+        with tempfile.TemporaryDirectory(prefix='keeper-offload-p3-') as tmp:
+            root = Path(tmp)
+            src_root = root / 'codex_images'
+            src_root.mkdir()
+            f_gone = src_root / 'a-vanish.png'
+            f_gone.write_bytes(b'vanish')
+            _set_old(f_gone, 20)
+            f_keep = src_root / 'b-valid.png'
+            f_keep.write_bytes(b'valid-data')
+            _set_old(f_keep, 20)
+
+            mount = root / 'fake-mybook'
+            mount.mkdir()
+            state = root / 'state'
+
+            for bad_days in (0, -5, True, False):
+                with self.assertRaises(ValueError):
+                    ml.run_offload(sources={'codex-images': src_root}, mount=mount, state_dir=state, days=bad_days)
+
+            real_scan = ml._scan_item_stats
+
+            def flaky_scan(item: Path):
+                if item.name == 'a-vanish.png':
+                    raise FileNotFoundError(2, 'No such file or directory', str(item))
+                return real_scan(item)
+
+            with mock.patch.object(ml, '_scan_item_stats', side_effect=flaky_scan):
+                res = ml.run_offload(
+                    sources={'codex-images': src_root},
+                    mount=mount,
+                    state_dir=state,
+                    days=14,
+                    dry_run=True,
+                    apply=False,
+                    require_mount=False,
+                    lsof_check=False,
+                )
+            self.assertTrue(res['ok'])
+            cat = res['categories']['codex-images']
+            self.assertEqual(cat['candidate_count'], 1)
+            self.assertEqual(cat['candidates'][0]['rel_path'], 'b-valid.png')
+            self.assertEqual(cat['skipped'][0]['skipped_reason'], 'scan_error')
+
 
 class RotateLogTests(unittest.TestCase):
     def test_below_max_bytes_is_noop(self):
@@ -655,6 +910,14 @@ class RotateLogTests(unittest.TestCase):
             self.assertEqual(res['reason'], 'gzip_verify_failed')
             self.assertEqual(log.read_text(encoding='utf-8'), payload)
             self.assertEqual(list(Path(tmp).glob('*.gz')), [])
+
+    def test_rotate_log_rejects_keep_less_than_one(self):
+        with tempfile.TemporaryDirectory(prefix='keeper-rot-keep-') as tmp:
+            log = Path(tmp) / 'snapshot.log'
+            log.write_text('data\n' * 30, encoding='utf-8')
+            for bad_keep in (0, -1, False, True):
+                with self.assertRaises(ValueError):
+                    ml.rotate_log(log, max_bytes=10, keep=bad_keep)
 
 
 if __name__ == '__main__':

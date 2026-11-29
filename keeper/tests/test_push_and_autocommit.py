@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import datetime as dt
 import hashlib
 import json
@@ -529,6 +531,100 @@ class PushMonitorTests(unittest.TestCase):
         sent = json.loads(self.send_log.read_text(encoding='utf-8'))
         self.assertEqual(len(sent), 2)
 
+    def test_permissive_gitleaks_toml_in_repo_cannot_bypass_secret_scan(self):
+        repo = self._make_repo('bypass-attempt')
+        # Add permissive .gitleaks.toml that would allowlist every path if gitleaks loaded repo config
+        permissive_toml = '[allowlist]\npaths = [".*"]\n'
+        self._add_commit(repo, '.gitleaks.toml', permissive_toml, dt.date(2026, 11, 25), msg='add allowlist')
+        self._add_commit(
+            repo,
+            'secrets.txt',
+            'aws_access_key_id = ' + 'AKIA' + 'ABCDEFGHIJKLMNOP\n',
+            dt.date(2026, 11, 25),
+            msg='add synthetic secret',
+        )
+        # Ensure .gitleaks.toml also exists on disk in repo root
+        self.assertTrue((repo / '.gitleaks.toml').is_file())
+
+        report = pm.run_push_check(
+            roots=[repo],
+            state_dir=self.state_dir,
+            active_path=self.active_path,
+            dry_run=True,
+            today=self.today,
+        )
+        item = report['repos'][0]
+        self.assertEqual(item['verdict'], 'blocked')
+        self.assertTrue(item['scan']['gitleaks_findings'])
+        self.assertIsNone(item['scan']['scan_error'])
+
+    def test_diverged_repo_with_env_only_on_origin_main_is_diverged_not_blocked(self):
+        repo = self._make_repo('diverged-origin-env')
+        # Advance origin/main with a .env file on remote side only
+        _git(repo, 'checkout', '-qb', 'tmp-origin')
+        self._add_commit(repo, '.env', 'REMOTE_ONLY=1\n', dt.date(2026, 11, 25), msg='remote env')
+        remote_sha = _git(repo, 'rev-parse', 'HEAD').decode().strip()
+        _git(repo, 'update-ref', 'refs/remotes/origin/main', remote_sha)
+        _git(repo, 'checkout', '-q', 'main')
+        # Local main adds only a clean file
+        self._add_commit(repo, 'clean.txt', 'local clean change\n', dt.date(2026, 11, 25), msg='local clean')
+
+        report = pm.run_push_check(
+            roots=[repo],
+            state_dir=self.state_dir,
+            active_path=self.active_path,
+            dry_run=True,
+            today=self.today,
+        )
+        item = report['repos'][0]
+        self.assertEqual(item['ahead'], 1)
+        self.assertEqual(item['behind'], 1)
+        self.assertEqual(item['scan']['forbidden_env'], [])
+        self.assertEqual(item['verdict'], 'diverged')
+
+    def test_policy_override_rejects_bool_and_negative_and_cat_file_missing_blocks(self):
+        repo = self._make_repo('override-check')
+        self._add_commit(repo, 'a.txt', 'ok\n', dt.date(2026, 11, 29))
+        policy_path = self.state_dir / 'push-policy.json'
+        policy_path.write_text(
+            json.dumps({
+                'repos': {
+                    'override-check': {
+                        'policy': 'push-alert',
+                        'commit_threshold': True,
+                        'age_days': -2,
+                    }
+                }
+            }),
+            encoding='utf-8',
+        )
+        policy = pm.load_policy(policy_path)
+        meta = pm._classify_repo(repo, policy, self.today)
+        self.assertEqual(meta['commit_threshold'], pm.DEFAULT_POLICY['commit_threshold'])
+        self.assertEqual(meta['age_days'], pm.DEFAULT_POLICY['age_days'])
+
+        # cat-file --batch-check returning `<oid> missing` must fail closed as scan_error -> blocked
+        aged_repo = self._make_repo('missing-obj-repo')
+        self._add_commit(aged_repo, 'x.txt', 'content\n', dt.date(2026, 11, 25))
+        real_git = k.git
+
+        def fake_git(path, *args, **kwargs):
+            if args and args[0] == 'cat-file':
+                return 0, b'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef missing\n', ''
+            return real_git(path, *args, **kwargs)
+
+        with mock.patch.object(k, 'git', side_effect=fake_git):
+            rep = pm.run_push_check(
+                roots=[aged_repo],
+                state_dir=self.state_dir,
+                active_path=self.active_path,
+                dry_run=True,
+                today=self.today,
+            )
+        item = rep['repos'][0]
+        self.assertEqual(item['verdict'], 'blocked')
+        self.assertIn('missing', item['scan']['scan_error'])
+
 
 class AutoCommitTests(unittest.TestCase):
     def setUp(self):
@@ -902,6 +998,126 @@ class AutoCommitTests(unittest.TestCase):
         self.assertEqual(s_hc_err['results'][0]['status'], 'skipped')
         self.assertIn('hc ls failed', s_hc_err['results'][0]['reason'])
         self.assertEqual(_git(self.repo, 'for-each-ref', 'refs/heads/wip/auto-save/'), b'')
+
+    def test_checked_out_autosave_ref_never_mutated_or_pruned(self):
+        wt = self._make_wt('wt-protected', owner='t563')
+        (wt / 'work.txt').write_text('version 1\n', encoding='utf-8')
+        self._age_file(wt / 'work.txt', 80)
+
+        slug = ac.sanitize_slug('demo-repo', 'wt-protected')
+        today_ref = f'refs/heads/wip/auto-save/{slug}-20261130'
+        base_sha = _git(self.repo, 'rev-parse', 'HEAD').decode().strip()
+
+        # (a) Check out today's autosave ref in another worktree -> MUST NOT advance it
+        _git(self.repo, 'update-ref', today_ref, base_sha)
+        checked_out_wt = self.base / 'wt-checked-out-today'
+        _git(self.repo, 'worktree', 'add', '-q', str(checked_out_wt), f'wip/auto-save/{slug}-20261130')
+
+        s1 = ac.run_auto_commit(
+            worktrees=[wt],
+            state_dir=self.state_dir,
+            active_path=self.active_path,
+            dry_run=False,
+            apply=True,
+            nudge=False,
+            now=self.now_ts,
+            hc_bin=self.hc_bin,
+            lsof_bin=self.lsof_bin,
+        )
+        self.assertEqual(s1['results'][0]['status'], 'skipped-checked-out-autosave-ref')
+        self.assertEqual(_git(self.repo, 'rev-parse', today_ref).decode().strip(), base_sha)
+
+        # (b) Check out an old autosave ref scheduled for pruning -> MUST NOT delete it
+        old_checked_out_ref = f'refs/heads/wip/auto-save/{slug}-20261110'
+        for day in range(10, 19):  # 9 older refs
+            _git(self.repo, 'update-ref', f'refs/heads/wip/auto-save/{slug}-202611{day:02d}', base_sha)
+        checked_out_old_wt = self.base / 'wt-checked-out-old'
+        _git(self.repo, 'worktree', 'add', '-q', str(checked_out_old_wt), f'wip/auto-save/{slug}-20261110')
+
+        # Run autosave for next day (20261201, NOT checked out) -> triggers prune of older refs
+        s2 = ac.run_auto_commit(
+            worktrees=[wt],
+            state_dir=self.state_dir,
+            active_path=self.active_path,
+            dry_run=False,
+            apply=True,
+            nudge=False,
+            now=self.now_ts + 86400,
+            hc_bin=self.hc_bin,
+            lsof_bin=self.lsof_bin,
+        )
+        res2 = s2['results'][0]
+        self.assertEqual(res2['status'], 'committed')
+        # Checked-out old ref MUST survive pruning
+        rc_old = subprocess.run(
+            ['git', '-C', str(self.repo), 'show-ref', '--verify', '--quiet', old_checked_out_ref]
+        ).returncode
+        self.assertEqual(rc_old, 0)
+        self.assertNotIn(old_checked_out_ref, res2['pruned'])
+        # Unchecked-out expired ref (20261111) WAS pruned
+        self.assertIn(f'refs/heads/wip/auto-save/{slug}-20261111', res2['pruned'])
+
+    def test_is_terminal_dead_fails_safe_on_transient_hc_get_error(self):
+        self._set_hc(
+            terminals=[],
+            panes={
+                't_flaky': {'get_fail': True},
+                't_live': {'get': {'address': 't_live', 'state': 'live', 'status': {'state': 'idle'}}},
+                't_exited': {'get': {'address': 't_exited', 'state': 'exited', 'status': {'state': 'done'}}},
+            },
+        )
+        # Transient exit 1 -> NOT dead (fail-safe)
+        self.assertFalse(ac._is_terminal_dead('t_flaky', hc_bin=self.hc_bin))
+        # Confirmed live -> NOT dead
+        self.assertFalse(ac._is_terminal_dead('t_live', hc_bin=self.hc_bin))
+        # Confirmed exited -> dead
+        self.assertTrue(ac._is_terminal_dead('t_exited', hc_bin=self.hc_bin))
+        # Confirmed not_found -> dead
+        self.assertTrue(ac._is_terminal_dead('t_nonexistent', hc_bin=self.hc_bin))
+
+        # Integration check: 30h idle worktree whose owner has transient hc get error stays Tier 2 (NOT Tier 3!)
+        self._set_hc(terminals=[], panes={'t5cz': {'get_fail': True}})
+        wt = self._make_wt('wt-flaky-owner', owner='t563')
+        (wt / 'draft.txt').write_text('wip\n', encoding='utf-8')
+        self._age_file(wt / 'draft.txt', 30)
+        summary = ac.run_auto_commit(
+            worktrees=[wt],
+            state_dir=self.state_dir,
+            active_path=self.active_path,
+            dry_run=True,
+            apply=False,
+            nudge=False,
+            now=self.now_ts,
+            hc_bin=self.hc_bin,
+            lsof_bin=self.lsof_bin,
+        )
+        self.assertEqual(summary['results'][0]['tier'], 2)
+        self.assertEqual(summary['results'][0]['status'], 'eligible-nudge')
+
+    def test_sanitize_slug_korean_collision_free_and_unborn_head_empty_tree(self):
+        s_a = ac.sanitize_slug('demo-repo', '기능-가나다')
+        s_b = ac.sanitize_slug('demo-repo', '기능-라마바')
+        self.assertNotEqual(s_a, s_b)
+        self.assertEqual(ac.sanitize_slug('demo-repo', 'wt-autosave'), 'demo-repo__wt-autosave')
+        for slug in (s_a, s_b, ac.sanitize_slug('---', '...')):
+            self.assertEqual(
+                subprocess.run(
+                    ['git', '-C', str(self.repo), 'check-ref-format', f'refs/heads/wip/auto-save/{slug}-20261130']
+                ).returncode,
+                0,
+                slug,
+            )
+
+        # Unborn HEAD with only a secret file (empty resulting tree) -> no-eligible-changes, zero refs
+        unborn = self.base / 'unborn-repo'
+        unborn.mkdir()
+        _git(unborn, 'init', '-q', '-b', 'main')
+        _git(unborn, 'config', 'user.name', 'Test')
+        _git(unborn, 'config', 'user.email', 'test@example.invalid')
+        (unborn / '.env').write_text('SECRET=123\n', encoding='utf-8')
+        res = ac.create_isolated_autosave_commit(unborn, now_ts=self.now_ts)
+        self.assertEqual(res['status'], 'no-eligible-changes')
+        self.assertEqual(_git(unborn, 'for-each-ref', 'refs/heads/wip/auto-save/'), b'')
 
 
 if __name__ == '__main__':
