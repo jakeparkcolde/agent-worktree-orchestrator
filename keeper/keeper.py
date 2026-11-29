@@ -6,6 +6,8 @@ import collections
 import datetime as dt
 import fnmatch
 import hashlib
+import importlib
+import importlib.util
 import json
 import os
 import plistlib
@@ -39,10 +41,40 @@ MAX_FOLDER_FILES = 2_000
 MAX_SNAPSHOT_BYTES = 200_000_000
 SNAPSHOT_CHANGE_RETRIES = 2
 SNAPSHOT_CHANGE_RETRY_DELAY = 5
+SNAPSHOT_LOG_MAX_BYTES = 20 * 1024 * 1024
+SNAPSHOT_LOG_KEEP = 14
+MYBOOK_MOUNT = Path('/Volumes/My Book')
 GB = 1_000_000_000
 STUDIO_LEAD = 't2py'
 CONTENT_LEAD = 't2q3'
 OWNER_LABELS = {'t2py':'스튜디오 총괄', 't2q1':'깃밥 총괄', 't2q2':'맥미니 운영 재작성 총괄', 't2q3':'콘텐츠 총괄', 't2q5':'네이버 순위 총괄', 't2q6':'작업폴더 관리 총괄', 't2q8':'마케팅 총괄', 't2qd':'판매 실무', 't2tk':'유통 실무', 't2pq':'학익 총괄', 't2rn':'SNS 총괄', 't2vd':'맥미니 운영 재작성 총괄', 't2qg':'단발성 업무'}
+
+def _sibling(name):
+    this_mod = sys.modules.get(__name__)
+    if __package__:
+        if this_mod is not None and hasattr(this_mod, 'git'):
+            sys.modules.setdefault(f'{__package__}.keeper', this_mod)
+    elif this_mod is not None and hasattr(this_mod, 'git'):
+        if 'keeper' not in sys.modules:
+            sys.modules['keeper'] = this_mod
+        elif not hasattr(sys.modules['keeper'], 'git') and 'keeper.keeper' not in sys.modules:
+            sys.modules['keeper.keeper'] = this_mod
+    path = (Path(__file__).resolve().parent / f'{name}.py').resolve()
+    candidates = [f'{__package__}.{name}'] if __package__ else []
+    candidates.extend((name, f'keeper.{name}'))
+    for key in candidates:
+        existing = sys.modules.get(key)
+        existing_file = getattr(existing, '__file__', None)
+        if existing is not None and existing_file and Path(existing_file).resolve() == path:
+            return existing
+    if __package__:
+        return importlib.import_module(f'{__package__}.{name}')
+    mod_name = f'keeper.{name}' if name in sys.modules else name
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 def nfc(value):
     return unicodedata.normalize('NFC', str(value))
@@ -146,9 +178,17 @@ def classify(path, shared, context):
         merged=git(path,'merge-base','--is-ancestor','HEAD','refs/heads/main')[0]
         if merged not in (0,1): raise ValueError('local main/merge check unavailable')
         item['merged']=merged==0
-        behind=git(path,'rev-list','--count','HEAD..refs/heads/main')
+        behind_ref='main'
+        behind_target='refs/heads/main'
+        upstream=git(path,'rev-parse','--abbrev-ref','--symbolic-full-name','@{upstream}')
+        if upstream[0]==0 and upstream[1].decode('utf-8','replace').strip()=='origin/main':
+            if git(path,'show-ref','--verify','--quiet','refs/remotes/origin/main')[0]==0:
+                behind_ref='origin/main'
+                behind_target='refs/remotes/origin/main'
+        behind=git(path,'rev-list','--count',f'HEAD..{behind_target}')
         if behind[0]: raise ValueError('behind count unavailable')
         item['behind']=int(behind[1])
+        item['behind_ref']=behind_ref
         sz=run(['du','-skx',path],timeout=180)
         if sz[0]: raise ValueError('size check failed: '+sz[2])
         item['bytes']=int(sz[1].split()[0])*1024
@@ -158,7 +198,7 @@ def classify(path, shared, context):
         item['review_pass_age_hours']=review_age(path)
         for episode, count in review_drafts(path):
             if count>=3: item['flags'].append(f'review drafts {count}: {episode}')
-        if item['behind']>20: item['flags'].append(f'behind main {item["behind"]} commits')
+        if item['behind']>20: item['flags'].append(f'behind {behind_ref} {item["behind"]} commits')
         if not item['merged'] and item['review_pass_age_hours'] is not None and item['review_pass_age_hours']>24:
             item['flags'].append('review passed >24h but not merged')
         if item['bytes']>20*GB: item['flags'].append('over 20 GB')
@@ -279,12 +319,56 @@ def fingerprint(item):
     obj={k:item.get(k) for k in ('classification','head','changes','change_signature','merged','behind','flags','reasons','secret_names','plist_refs')}
     return hashlib.sha256(json.dumps(obj,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
 
-def write_report(report,state_dir,board):
+def _resolve_owner_display(owner, active_path=None):
+    if not owner:
+        return owner, ''
+    if active_path is not None:
+        roles = _sibling('roles')
+        info = roles.resolve_owner(owner, active_path=active_path)
+        if info.get('resolved') and info.get('address'):
+            addr = info['address']
+            label = info.get('label')
+            return addr, f'{label} ({addr})' if label else addr
+        label = OWNER_LABELS.get(owner) or info.get('label')
+        return owner, f'{label} ({owner})' if label else owner
+    if owner in OWNER_LABELS:
+        return owner, f'{OWNER_LABELS[owner]} ({owner})'
+    roles = _sibling('roles')
+    token_lower = str(owner).strip().lower()
+    if token_lower in roles.ROLE_TO_ACTIVE_KEY or token_lower in roles.ROLE_LABELS:
+        info = roles.resolve_owner(owner)
+        if info.get('resolved') and info.get('address'):
+            addr = info['address']
+            label = info.get('label')
+            return addr, f'{label} ({addr})' if label else addr
+        label = info.get('label')
+        return owner, f'{label} ({owner})' if label else owner
+    return owner, owner
+
+def write_report(report,state_dir,board,active_path=None):
     state_file=state_dir/'state.json'
     try: state=json.loads(state_file.read_text())
     except (OSError,ValueError): state={}
     now=dt.datetime.now(dt.timezone.utc); today=dt.date.today(); current={}
-    groups=collections.defaultdict(list); excluded=[]; owner_held=[]
+    groups=collections.defaultdict(list); excluded=[]; owner_held=[]; titles={}
+    def track_owner(raw_owner):
+        target,title=_resolve_owner_display(raw_owner,active_path=active_path)
+        if target and target not in titles: titles[target]=title
+        return target,title
+    studio_lead=STUDIO_LEAD; content_lead=CONTENT_LEAD
+    if active_path is not None:
+        roles=_sibling('roles')
+        studio_info=roles.resolve_owner('overall-lead',active_path=active_path)
+        if studio_info.get('resolved') and studio_info.get('address'):
+            studio_lead=studio_info['address']
+            label=studio_info.get('label')
+            titles[studio_lead]=f'{label} ({studio_lead})' if label else studio_lead
+        content_info=roles.resolve_owner('content-lead',active_path=active_path)
+        if content_info.get('resolved') and content_info.get('address'):
+            content_lead=content_info['address']
+            label=content_info.get('label')
+            titles[content_lead]=f'{label} ({content_lead})' if label else content_lead
+    track_owner(studio_lead); track_owner(content_lead)
     for item in report['items']:
         if item.get('kind')=='symlink':
             excluded.append(item); continue
@@ -301,9 +385,11 @@ def write_report(report,state_dir,board):
             if held and age>7: owner_held.append((item,ownership['owner'],until))
             current[key]={'fingerprint':fp,'first_seen':first}
         if item['classification']=='C' and not item.get('flags'): continue
-        targets={item.get('owner') or STUDIO_LEAD}
-        if any('over 20 GB' in f for f in item.get('flags',[])): targets.add(STUDIO_LEAD)
-        if any('review drafts' in f for f in item.get('flags',[])): targets.add(CONTENT_LEAD)
+        raw_owner=item.get('owner')
+        owner_target=track_owner(raw_owner)[0] if raw_owner else studio_lead
+        targets={owner_target}
+        if any('over 20 GB' in f for f in item.get('flags',[])): targets.add(studio_lead)
+        if any('review drafts' in f for f in item.get('flags',[])): targets.add(content_lead)
         details=item.get('flags',[])+item.get('reasons',[])
         if item.get('changes'): details.append(f"미커밋 {item['changes']}건")
         if item.get('merged') is False: details.append('로컬 main 미병합')
@@ -313,22 +399,22 @@ def write_report(report,state_dir,board):
         line=f"- **{item['classification']}** `{item['path']}` — "+(', '.join(details) or '확인 필요')
         for target in targets: groups[target].append(line)
     for alert in report.get('main_review_drafts',[]):
-        groups[CONTENT_LEAD].append(f"- 원본 회차 review-draft {alert['count']}개: `{alert['path']}`")
+        groups[content_lead].append(f"- 원본 회차 review-draft {alert['count']}개: `{alert['path']}`")
     if report['free_bytes'] is not None and report['free_bytes']<300*GB:
-        groups[STUDIO_LEAD].append(f"- 스튜디오 내장 여유 공간 300 GB 미만: {report['free_bytes']/GB:.1f} GB")
+        groups[studio_lead].append(f"- 스튜디오 내장 여유 공간 300 GB 미만: {report['free_bytes']/GB:.1f} GB")
     counts=collections.Counter(i['classification'] for i in report['items'])
     lines=['# 작업 폴더 현황',f"점검: {report['timestamp']}",'','## Jake 결정 대기']
     waiting=[i for i in report['items'] if i.get('jake_waiting') and i.get('kind')!='symlink']
     lines += [f"- {i['path']} — {i['classification']}, 변화 없음 {i['unchanged_days']}일" for i in waiting] or ['- 없음']
     lines += ['', '## 주인 처리 예정']
     for item,owner,until in owner_held:
-        title=f"{OWNER_LABELS[owner]} ({owner})" if owner in OWNER_LABELS else owner
+        _,title=_resolve_owner_display(owner,active_path=active_path)
         lines.append(f"- {item['path']} — {item['classification']}, 주인 {title}, {until.isoformat()}까지, 변화 없음 {item['unchanged_days']}일")
     if not owner_held: lines.append('- 없음')
     lines += ['', '## 요약', '- '+', '.join(f'{c}: {counts[c]}' for c in 'ABCD'),f"- 내장 여유: {report['free_bytes']/GB:.1f} GB" if report['free_bytes'] is not None else '- 디스크 여유 확인 실패', '', '## 총괄별 확인']
     if not groups: lines.append('- 없음')
     for owner,entries in sorted(groups.items()):
-        title=f"{OWNER_LABELS[owner]} ({owner})" if owner in OWNER_LABELS else owner
+        title=titles.get(owner) or _resolve_owner_display(owner,active_path=active_path)[1]
         lines += ['',f'### {title}',*entries]
     if excluded:
         lines += ['', '## 자동 처리 제외']
@@ -926,8 +1012,12 @@ def main(argv=None):
     ap=argparse.ArgumentParser(prog='keeper'); sub=ap.add_subparsers(dest='cmd',required=True)
     p=sub.add_parser('new'); p.add_argument('repo'); p.add_argument('task'); p.add_argument('--owner',required=True); p.add_argument('--until',required=True); p.add_argument('--root',type=Path,default=ROOT)
     p=sub.add_parser('adopt'); p.add_argument('path'); p.add_argument('--owner',required=True); p.add_argument('--task',required=True); p.add_argument('--until',required=True)
-    p=sub.add_parser('check'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--dry-run',action='store_true'); p.add_argument('--close',action='store_true'); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--board',type=Path,default=BOARD)
+    p=sub.add_parser('check'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--dry-run',action='store_true'); p.add_argument('--close',action='store_true'); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--board',type=Path,default=BOARD); p.add_argument('--active-json',type=Path,default=None)
     p=sub.add_parser('snapshot'); p.add_argument('paths',nargs='*'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--dry-run',action='store_true')
+    p=sub.add_parser('push-check'); p.add_argument('paths',nargs='*'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--policy',type=Path,default=None); p.add_argument('--active-json',type=Path,default=None); p.add_argument('--dry-run',action='store_true'); p.add_argument('--notify',action='store_true')
+    p=sub.add_parser('mirror'); p.add_argument('paths',nargs='*'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--mount',type=Path,default=MYBOOK_MOUNT); p.add_argument('--dry-run',action='store_true'); p.add_argument('--apply',action='store_true'); p.add_argument('--verify',action='store_true')
+    p=sub.add_parser('offload'); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--mount',type=Path,default=MYBOOK_MOUNT); p.add_argument('--days',type=int,default=14); p.add_argument('--dry-run',action='store_true'); p.add_argument('--apply',action='store_true'); p.add_argument('--hf-link-plan',action='store_true')
+    p=sub.add_parser('auto-commit'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--active-json',type=Path,default=None); p.add_argument('--nudge-hours',type=float,default=24); p.add_argument('--autosave-hours',type=float,default=72); p.add_argument('--dry-run',action='store_true'); p.add_argument('--nudge',action='store_true'); p.add_argument('--apply',action='store_true')
     a=ap.parse_args(argv)
     try:
         if a.cmd=='new':
@@ -956,8 +1046,41 @@ def main(argv=None):
                     for item in report['items']:
                         if item['classification']=='A':
                             ok,why=safe_close(item,a.root); report['closed'].append({'path':item['path'],'closed':ok,'reason':why})
-            if not a.dry_run: write_report(report,a.state_dir,a.board)
+            if not a.dry_run: write_report(report,a.state_dir,a.board,active_path=a.active_json)
             print(json.dumps(report,ensure_ascii=False,indent=2)); return 0 if report['context_complete'] else 2
+        if a.cmd=='push-check':
+            pm=_sibling('push_monitor')
+            roots=[Path(x) for x in a.paths] if a.paths else list(dict.fromkeys(moved_roots()+primary_roots(a.state_dir/'config.json')))
+            effective_dry_run=bool(a.dry_run or not a.notify)
+            kwargs={'roots':roots,'state_dir':a.state_dir,'policy_path':a.policy,'dry_run':effective_dry_run,'notify':bool(a.notify)}
+            if a.active_json is not None: kwargs['active_path']=a.active_json
+            report=pm.run_push_check(**kwargs)
+            print(json.dumps(report,ensure_ascii=False,indent=2))
+            return 1 if report.get('notify_status')=='error' else 0
+        if a.cmd=='mirror':
+            ml=_sibling('mybook_lifecycle')
+            roots=[Path(x) for x in a.paths] if a.paths else list(dict.fromkeys(moved_roots()+primary_roots(a.state_dir/'config.json')))
+            effective_dry_run=bool(a.dry_run or not a.apply)
+            result=ml.run_mirror(repos=roots,mount=a.mount,state_dir=a.state_dir,dry_run=effective_dry_run,verify=bool(a.verify))
+            print(json.dumps(result,ensure_ascii=False,indent=2))
+            return 0 if result.get('ok') else 1
+        if a.cmd=='offload':
+            ml=_sibling('mybook_lifecycle')
+            effective_apply=bool(a.apply and not a.dry_run)
+            effective_dry_run=not effective_apply
+            result=ml.run_offload(mount=a.mount,state_dir=a.state_dir,days=a.days,dry_run=effective_dry_run,apply=effective_apply,hf_link_plan=bool(a.hf_link_plan))
+            print(json.dumps(result,ensure_ascii=False,indent=2))
+            return 0 if result.get('ok') else 1
+        if a.cmd=='auto-commit':
+            ac=_sibling('auto_commit')
+            effective_nudge=bool(a.nudge and not a.dry_run)
+            effective_apply=bool(a.apply and not a.dry_run)
+            effective_dry_run=bool(a.dry_run or not (a.nudge or a.apply))
+            kwargs={'root':a.root,'state_dir':a.state_dir,'nudge_hours':a.nudge_hours,'autosave_hours':a.autosave_hours,'dry_run':effective_dry_run,'apply':effective_apply,'nudge':effective_nudge}
+            if a.active_json is not None: kwargs['active_path']=a.active_json
+            result=ac.run_auto_commit(**kwargs)
+            print(json.dumps(result,ensure_ascii=False,indent=2))
+            return 1 if any(r.get('status') in ('error','nudge-error') for r in result.get('results',[])) else 0
         excludes=snapshot_excludes(a.state_dir/'config.json')
         paths=[Path(x) for x in a.paths] if a.paths else inventory(a.root)+moved_roots()+primary_roots(a.state_dir/'config.json')
         if not a.paths:
@@ -983,7 +1106,12 @@ def main(argv=None):
                     results.append({'path':str(path),'error':'metadata reverse pointer unavailable'}); continue
             try: results.append(snapshot(path,dry_run=a.dry_run,exclude=excludes))
             except (OSError,RuntimeError,ValueError) as e: results.append({'path':str(path),'error':str(e)})
-        if not a.dry_run: atomic_json(a.state_dir/'snapshot-latest.json',{'timestamp':iso(),'results':results})
+        if not a.dry_run:
+            atomic_json(a.state_dir/'snapshot-latest.json',{'timestamp':iso(),'results':results})
+            try:
+                _sibling('mybook_lifecycle').rotate_log(a.state_dir/'snapshot.log',max_bytes=SNAPSHOT_LOG_MAX_BYTES,keep=SNAPSHOT_LOG_KEEP)
+            except Exception:
+                pass
         print(json.dumps(results,ensure_ascii=False,indent=2)); return 1 if any('error' in x for x in results) else 0
     except (OSError,RuntimeError,ValueError) as e:
         print(f'keeper: {e}',file=sys.stderr); return 1

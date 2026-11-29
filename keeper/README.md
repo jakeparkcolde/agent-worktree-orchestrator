@@ -27,6 +27,17 @@
 - `launchagents/`의 두 파일은 스튜디오 primary checkout을 가리키는 03:30 snapshot 및 04:30 check 정의다. Jake 승인에 따라 2026-11-06 스튜디오에 등록됐다. check는 총괄별 메모만 기록하며 자동 종료는 비활성이다. 첫 snapshot은 62개 성공·unborn HEAD 1개 실패였고, 수정 후 실패한 저장소만 재검증했다. 다음 정기 snapshot 성공은 아직 미확인이다.
 - `hooks/moved-repo-guard`는 Jake 승인에 따라 2026-11-06 맥미니의 MOVED 실존 저장소 18곳에 pre-commit·pre-merge-commit으로 설치됐다. 설치 당시 기존 훅과 별도 `core.hooksPath`는 없었다. 새 저장소나 기존 훅이 있으면 덮어쓰지 말고 보존·연결 방식을 확인한다. 경로별 해시와 롤백은 Studio_base `handoffs/work/2026-11-06-worktree-audit/KEEPER-INSTALL-PROGRESS-20261106.md`에 기록했다.
 
+## 라이프사이클 서브커맨드 및 위생 기능
+
+- 모든 신규 서브커맨드는 기본이 읽기 전용/드라이런(`dry_run=True`)이며 `--dry-run`이 `--apply`/`--notify`/`--nudge`보다 항상 우선한다. 어떠한 경로에서도 `git push`를 실행하지 않는다.
+- `python3 keeper/keeper.py push-check [<paths>...] [--root <dir>] [--state-dir <dir>] [--policy <file>] [--active-json <file>] [--dry-run] [--notify]`: 로컬 `refs/remotes/origin/main..HEAD` 기준으로 미푸시 커밋 수·경과일·50MB 초과 blob·금지 `.env*`·`gitleaks`(fail-closed)를 점검하고 JSON을 출력한다. 경로 미지정 시 `moved_roots() + primary_roots()`(중복 제거)를 대상으로 하며, `--notify` 지정 시(단 `--dry-run` 미지정) `overall-lead`의 빈 프롬프트가 확인된 경우에만 1회 배치 알림을 보낸다.
+- `python3 keeper/keeper.py mirror [<paths>...] [--root <dir>] [--state-dir <dir>] [--mount <path>] [--dry-run] [--apply] [--verify]`: My Book TCC 안전 가드(`verify_mybook_ready`: 마운트·`VolumeUUID`·타임아웃 제한 쓰기 프로브) 통과 후 `<mount>/Studio-Vault/git-mirrors/<name>-<sha8>.git`에 `refs/heads/*`, `refs/tags/*`, `refs/wip/*`를 증분 베어 미러링한다(`--verify` 시 `git fsck --connectivity-only --no-dangling` 수행). 기본값은 `--dry-run`이며 `--apply` 명시 시에만 기록한다.
+- `python3 keeper/keeper.py offload [--state-dir <dir>] [--mount <path>] [--days 14] [--dry-run] [--apply] [--hf-link-plan]`: `codex-sessions`, `codex-images`, `gemini-brain`, `claude-projects`(`.jsonl`), `hyperframes-cache`의 오래된 콜드 데이터를 `<mount>/Studio-Archive/agent-cold`로 복사·전 파일 SHA-256 대조·`SHA256SUMS`/매니페스트 기록 후 검증된 원본만 제거한다(`lsof` 점유·활성 세션·심볼릭 링크·기존 대상은 보존). `--hf-link-plan`은 `~/.cache/huggingface` 읽기 전용 이전 계획을 포함한다. 기본값은 `--dry-run`이다.
+- `python3 keeper/keeper.py auto-commit [--root <dir>] [--state-dir <dir>] [--active-json <file>] [--nudge-hours 24] [--autosave-hours 72] [--dry-run] [--nudge] [--apply]`: 3단계 자율 유휴 커밋 안전 엔진. 유효 Git 메타데이터·`lsof +D` 비어 있음·활성 Herdr cwd 부재를 모두 확인한 뒤, Tier 2(24~72h)는 `--nudge` 시 소유자에게 24시간 1회 안내, Tier 3(72h+ 또는 소유자 미해석/종료 + 24h+)는 `--apply` 시 임시 `GIT_INDEX_FILE` + `gitleaks` 검사로 워킹 트리·인덱스·`HEAD`·`main`을 건드리지 않고 `refs/heads/wip/auto-save/<slug>-<YYYYMMDD>`에 격리 체크포인트(최신 7개 유지)를 저장한다.
+- **`origin/main` 추적 behind 점검**: `classify()`는 브랜치의 `@{upstream}`이 `origin/main`이고 `refs/remotes/origin/main`이 존재하면 로컬 `main` 대신 `origin/main` 대비 `behind`를 계산하고 `behind_ref: "origin/main"`을 기록해 로컬 `main` 선행으로 인한 오탐을 방지한다. 그 외에는 기존 로컬 `main` 비교(`behind_ref: "main"`)를 유지한다.
+- **`snapshot.log` 자동 로테이션**: `snapshot`(비-dry-run) 완료 후 `mybook_lifecycle.rotate_log()`로 `<state-dir>/snapshot.log`가 20MB 이상이면 `.YYYYMMDD-HHMMSS.gz`로 압축·검증 후 inode를 유지한 채 in-place truncate하고 최신 14개 아카이브만 보존한다(로그 파일 부재 시 안전 무시).
+- **동적 총괄 해석 (`roles.py` / `active.json`)**: `write_report(..., active_path=...)`와 `check --active-json <file>`은 기존 `STUDIO_LEAD`/`CONTENT_LEAD`/`OWNER_LABELS` 기본값과 하위 호환을 유지하면서, 표준 역할 키(`overall-lead`, `worktree-lead`, `content-lead` 등) 또는 지정한 `active.json`을 통해 현재 활성 터미널 주소와 한글 역할명을 동적으로 해석한다.
+
 ## 현재 제한
 
 - 15%p 주간 Codex 사용량은 프로젝트 귀속·중복 세션의 신뢰성 검증이 필요하므로 미구현.
