@@ -52,6 +52,7 @@ DEFAULT_SIGTERM_TIMEOUT = 5.0
 DEFAULT_SIGTERM_POLL = 0.2
 DEFAULT_SETTLE_SECONDS = 2.0
 SELF_PROTECTED_TERMINAL = 't550'
+PERSONAL_DESK_SPACE_ID = 'sp8a05ed3406ca2a455b95fa559213f7b7'
 
 DEFAULT_ROLES_JSON = (
     Path.home() / 'orca/projects/Studio_base/tools/orchestration/roles.json'
@@ -65,6 +66,8 @@ DEFAULT_VIEW_JSON = (
 DEFAULT_INBOX_LOG = (
     Path.home() / 'orca/projects/Studio_base/dashboard/inbox-log.md'
 )
+DEFAULT_VOICE_TARGETS_REL = Path('.local/share/jarvis-voice/targets.json')
+DEFAULT_VOICE_ENABLED_REL = Path('.local/share/jarvis-voice/enabled')
 
 ACTIVITY_STATE_FILENAME = 'idle-session-activity.json'
 LEDGER_FILENAME = 'idle-closed-sessions.md'
@@ -350,9 +353,82 @@ def _extract_status_app_and_state(info: dict[str, Any]) -> tuple[str | None, str
     return app, state
 
 
+def load_voice_linked_terminals(
+    targets_json_path: Path | str | None,
+    enabled_path: Path | str | None,
+) -> set[str]:
+    """Load terminals linked to Jarvis voice / smart-glasses bridges (fail-closed if corrupt)."""
+    linked: set[str] = set()
+    if targets_json_path is not None:
+        tpath = Path(targets_json_path)
+        if tpath.exists():
+            try:
+                raw = json.loads(tpath.read_text(encoding='utf-8'))
+            except (OSError, ValueError) as e:
+                raise RuntimeError(f'failed to parse jarvis-voice targets.json ({tpath}): {e}') from e
+            if not isinstance(raw, dict):
+                raise RuntimeError(f'malformed jarvis-voice targets.json ({tpath}): root is not an object')
+            for top_key in ('lead', 'personal'):
+                val = raw.get(top_key)
+                if isinstance(val, str) and val.strip():
+                    linked.add(val.strip())
+            roles_map = raw.get('roles')
+            if isinstance(roles_map, dict):
+                for entry in roles_map.values():
+                    if isinstance(entry, dict):
+                        pane = entry.get('pane')
+                        if isinstance(pane, str) and pane.strip():
+                            linked.add(pane.strip())
+    if enabled_path is not None:
+        epath = Path(enabled_path)
+        if epath.exists():
+            try:
+                text = epath.read_text(encoding='utf-8')
+            except OSError as e:
+                raise RuntimeError(f'failed to read jarvis-voice enabled ({epath}): {e}') from e
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped and not stripped.startswith('#'):
+                    linked.add(stripped)
+    return linked
+
+
+def load_config_exclusions(state_dir: Path) -> tuple[set[str], set[str]]:
+    """Load optional idle_close_exclude_panes / idle_close_exclude_spaces from config.json."""
+    config_path = state_dir / 'config.json'
+    if not config_path.exists():
+        return set(), set()
+    try:
+        cfg = json.loads(config_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as e:
+        raise ValueError(f'invalid keeper config: {e}') from e
+    if not isinstance(cfg, dict):
+        raise ValueError('keeper config must be a JSON object')
+    panes: set[str] = set()
+    spaces: set[str] = set()
+    raw_panes = cfg.get('idle_close_exclude_panes')
+    if raw_panes is not None:
+        if not isinstance(raw_panes, list):
+            raise ValueError('idle_close_exclude_panes must be a list')
+        for item in raw_panes:
+            if isinstance(item, str) and item.strip():
+                panes.add(item.strip())
+    raw_spaces = cfg.get('idle_close_exclude_spaces')
+    if raw_spaces is not None:
+        if not isinstance(raw_spaces, list):
+            raise ValueError('idle_close_exclude_spaces must be a list')
+        for item in raw_spaces:
+            if isinstance(item, str) and item.strip():
+                spaces.add(item.strip())
+    return panes, spaces
+
+
 def _is_personal_desk(info: dict[str, Any], ls_entry: dict[str, Any]) -> bool:
     labels = info.get('labels') if isinstance(info.get('labels'), dict) else {}
     fg = info.get('foreground') if isinstance(info.get('foreground'), dict) else {}
+    space_id = str(labels.get('herdr.space') or '').strip()
+    if space_id == PERSONAL_DESK_SPACE_ID:
+        return True
     fields = (
         info.get('cwd'),
         fg.get('cwd'),
@@ -366,7 +442,13 @@ def _is_personal_desk(info: dict[str, Any], ls_entry: dict[str, Any]) -> bool:
     for val in fields:
         if not isinstance(val, str):
             continue
-        if 'personal-desk' in val.lower() or '개인비서' in val:
+        low = val.lower()
+        if (
+            'personal-desk' in low
+            or 'personal-inbox' in low
+            or '개인비서' in val
+            or '개인 비서' in val
+        ):
             return True
     return False
 
@@ -1071,6 +1153,8 @@ def run_close_idle_sessions(
     roles_json: Path | str = DEFAULT_ROLES_JSON,
     agents_md: Path | str = DEFAULT_AGENTS_MD,
     view_json: Path | str = DEFAULT_VIEW_JSON,
+    voice_targets_json: Path | str | None = None,
+    voice_enabled_path: Path | str | None = None,
     no_inbox_log: bool = False,
     now: float | int | dt.datetime | None = None,
     home: Path | str | None = None,
@@ -1102,10 +1186,22 @@ def run_close_idle_sessions(
     # 1. Validate threshold hours (fail-closed)
     threshold_hours = resolve_threshold_hours(hours, state_root)
 
-    # 2. Load protected lead sets & selected tab (fail-closed on any parse failure)
+    # 2. Load protected lead sets, voice/smart-glasses links, config exclusions & selected tab (fail-closed)
     roles_leads = load_lead_terminals_from_roles_json(roles_json)
     agents_leads = load_lead_terminals_from_agents_md(agents_md)
     lead_terminals = roles_leads | agents_leads
+    eff_voice_targets = (
+        Path(voice_targets_json)
+        if voice_targets_json is not None
+        else (home_dir / DEFAULT_VOICE_TARGETS_REL)
+    )
+    eff_voice_enabled = (
+        Path(voice_enabled_path)
+        if voice_enabled_path is not None
+        else (home_dir / DEFAULT_VOICE_ENABLED_REL)
+    )
+    voice_linked_terminals = load_voice_linked_terminals(eff_voice_targets, eff_voice_enabled)
+    config_excluded_panes, config_excluded_spaces = load_config_exclusions(state_root)
     selected_tab = load_selected_tab(view_json)
 
     self_ids = {SELF_PROTECTED_TERMINAL}
@@ -1260,9 +1356,18 @@ def run_close_idle_sessions(
             results.append(item)
             continue
 
-        # Personal desk protection
+        # Personal desk, smart-glasses/voice-linked, and explicit config exclusions
         if _is_personal_desk(info, term):
             item['reason'] = 'personal_desk'
+            results.append(item)
+            continue
+        if addr in voice_linked_terminals:
+            item['reason'] = 'voice_linked'
+            results.append(item)
+            continue
+        space_id = str(labels.get('herdr.space') or '').strip()
+        if addr in config_excluded_panes or (space_id and space_id in config_excluded_spaces):
+            item['reason'] = 'config_excluded'
             results.append(item)
             continue
 

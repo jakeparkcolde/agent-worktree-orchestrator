@@ -1552,6 +1552,110 @@ sys.exit(k.main([
         self.assertEqual(r4['results'][0]['status'], 'closed')
         self.assertEqual(kills, [(18001, signal.SIGTERM)])
 
+    def test_personal_space_spaced_korean_voice_linked_and_config_exclusions(self):
+        # 1. Pane inside 개인비서 스튜디오 space ID even with neutral cwd/name -> personal_desk
+        # 2. Pane with '개인 비서' (spaced) or 'personal-inbox' -> personal_desk
+        # 3. Pane linked in ~/.local/share/jarvis-voice/targets.json (personal / roles[*].pane) & enabled -> voice_linked
+        # 4. Pane/space excluded via config.json -> config_excluded
+        c_space = '81111111-1111-4111-8111-111111111111'
+        c_spaced = '82222222-2222-4222-8222-222222222222'
+        c_voice1 = '83333333-3333-4333-8333-333333333333'
+        c_voice2 = '84444444-4444-4444-8444-444444444444'
+        c_cfg_pane = '85555555-5555-4555-8555-555555555555'
+        c_cfg_space = '86666666-6666-4666-8666-666666666666'
+        for cid in (c_space, c_spaced, c_voice1, c_voice2, c_cfg_pane, c_cfg_space):
+            self._create_agy_brain(cid)
+
+        # Create fake jarvis-voice targets.json and enabled under fake home
+        jv_dir = self.home / '.local' / 'share' / 'jarvis-voice'
+        jv_dir.mkdir(parents=True, exist_ok=True)
+        (jv_dir / 'targets.json').write_text(
+            json.dumps({
+                'lead': 't5y3',
+                'personal': 't9a3',
+                'roles': {'radar': {'pane': 't9a4', 'label': '레이더'}},
+            }),
+            encoding='utf-8',
+        )
+        (jv_dir / 'enabled').write_text('# comment\nt9a3\nt9a4\n', encoding='utf-8')
+
+        cfg_state = self.base / 'state_excl'
+        cfg_state.mkdir(parents=True, exist_ok=True)
+        (cfg_state / 'config.json').write_text(
+            json.dumps({
+                'idle_close_exclude_panes': ['t9a5'],
+                'idle_close_exclude_spaces': ['sp_custom_protected'],
+            }),
+            encoding='utf-8',
+        )
+
+        ls_1, g_1 = self._make_pane(
+            't9a1', app='antigravity', status_state='done', hours_ago=10.0, root_pid=29001, fg_pid=29002,
+            fg_argv=['agy', '--conversation', c_space],
+            cwd='/tmp/neutral',
+            where='neutral / neutral',
+        )
+        g_1['labels']['herdr.space'] = idle.PERSONAL_DESK_SPACE_ID
+        ls_2, g_2 = self._make_pane(
+            't9a2', app='antigravity', status_state='done', hours_ago=10.0, root_pid=29003, fg_pid=29004,
+            fg_argv=['agy', '--conversation', c_spaced],
+            cwd='/tmp/neutral',
+            ovis_pane='스마트 글래스 개인 비서',
+            where='other / tab',
+        )
+        ls_3, g_3 = self._make_pane(
+            't9a3', app='antigravity', status_state='done', hours_ago=10.0, root_pid=29005, fg_pid=29006,
+            fg_argv=['agy', '--conversation', c_voice1],
+            cwd='/tmp/neutral',
+            where='other / voice',
+        )
+        ls_4, g_4 = self._make_pane(
+            't9a4', app='antigravity', status_state='done', hours_ago=10.0, root_pid=29007, fg_pid=29008,
+            fg_argv=['agy', '--conversation', c_voice2],
+            cwd='/tmp/neutral',
+            where='other / radar',
+        )
+        ls_5, g_5 = self._make_pane(
+            't9a5', app='antigravity', status_state='done', hours_ago=10.0, root_pid=29009, fg_pid=29010,
+            fg_argv=['agy', '--conversation', c_cfg_pane],
+            cwd='/tmp/neutral',
+            where='other / pinned',
+        )
+        ls_6, g_6 = self._make_pane(
+            't9a6', app='antigravity', status_state='done', hours_ago=10.0, root_pid=29011, fg_pid=29012,
+            fg_argv=['agy', '--conversation', c_cfg_space],
+            cwd='/tmp/neutral',
+            where='other / space',
+        )
+        g_6['labels']['herdr.space'] = 'sp_custom_protected'
+        self._set_hc_state({
+            'ls': [ls_1, ls_2, ls_3, ls_4, ls_5, ls_6],
+            'get': {'t9a1': g_1, 't9a2': g_2, 't9a3': g_3, 't9a4': g_4, 't9a5': g_5, 't9a6': g_6},
+            'read': {a: 'done\n>\n' for a in ('t9a1', 't9a2', 't9a3', 't9a4', 't9a5', 't9a6')},
+        })
+
+        kills: list[tuple[int, int]] = []
+        res = self._run(
+            dry_run=False,
+            apply=True,
+            state_dir=cfg_state,
+            kill_fn=lambda pid, sig: kills.append((pid, sig)),
+        )
+        self.assertEqual(res['closed_count'], 0)
+        self.assertEqual(kills, [])
+        reasons = {r['address']: r['reason'] for r in res['results']}
+        self.assertEqual(reasons['t9a1'], 'personal_desk')
+        self.assertEqual(reasons['t9a2'], 'personal_desk')
+        self.assertEqual(reasons['t9a3'], 'voice_linked')
+        self.assertEqual(reasons['t9a4'], 'voice_linked')
+        self.assertEqual(reasons['t9a5'], 'config_excluded')
+        self.assertEqual(reasons['t9a6'], 'config_excluded')
+
+        # Corrupt targets.json must fail-closed
+        (jv_dir / 'targets.json').write_text('{broken json', encoding='utf-8')
+        with self.assertRaises(RuntimeError):
+            self._run(dry_run=True, state_dir=cfg_state)
+
 
 if __name__ == '__main__':
     unittest.main()
