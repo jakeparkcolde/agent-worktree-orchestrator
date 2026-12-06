@@ -1018,6 +1018,7 @@ def main(argv=None):
     p=sub.add_parser('mirror'); p.add_argument('paths',nargs='*'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--mount',type=Path,default=MYBOOK_MOUNT); p.add_argument('--dry-run',action='store_true'); p.add_argument('--apply',action='store_true'); p.add_argument('--verify',action='store_true')
     p=sub.add_parser('offload'); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--mount',type=Path,default=MYBOOK_MOUNT); p.add_argument('--days',type=int,default=14); p.add_argument('--dry-run',action='store_true'); p.add_argument('--apply',action='store_true'); p.add_argument('--hf-link-plan',action='store_true')
     p=sub.add_parser('auto-commit'); p.add_argument('--root',type=Path,default=ROOT); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--active-json',type=Path,default=None); p.add_argument('--nudge-hours',type=float,default=24); p.add_argument('--autosave-hours',type=float,default=72); p.add_argument('--dry-run',action='store_true'); p.add_argument('--nudge',action='store_true'); p.add_argument('--apply',action='store_true')
+    p=sub.add_parser('close-idle-sessions'); p.add_argument('--dry-run',action='store_true'); p.add_argument('--apply',action='store_true'); p.add_argument('--hours',type=float,default=None); p.add_argument('--state-dir',type=Path,default=STATE); p.add_argument('--ledger',type=Path,default=None); p.add_argument('--inbox-log',type=Path,default=None); p.add_argument('--roles-json',type=Path,default=None); p.add_argument('--agents-md',type=Path,default=None); p.add_argument('--view-json',type=Path,default=None); p.add_argument('--no-inbox-log',action='store_true')
     a=ap.parse_args(argv)
     try:
         if a.cmd=='new':
@@ -1081,6 +1082,19 @@ def main(argv=None):
             result=ac.run_auto_commit(**kwargs)
             print(json.dumps(result,ensure_ascii=False,indent=2))
             return 1 if any(r.get('status') in ('error','nudge-error','scan-unavailable') for r in result.get('results',[])) else 0
+        if a.cmd=='close-idle-sessions':
+            idle=_sibling('idle_sessions')
+            effective_apply=bool(a.apply and not a.dry_run)
+            effective_dry_run=not effective_apply
+            kwargs={'hours':a.hours,'dry_run':effective_dry_run,'apply':effective_apply,'state_dir':a.state_dir,'no_inbox_log':bool(a.no_inbox_log)}
+            if a.ledger is not None: kwargs['ledger_path']=a.ledger
+            if a.inbox_log is not None: kwargs['inbox_log']=a.inbox_log
+            if a.roles_json is not None: kwargs['roles_json']=a.roles_json
+            if a.agents_md is not None: kwargs['agents_md']=a.agents_md
+            if a.view_json is not None: kwargs['view_json']=a.view_json
+            result=idle.run_close_idle_sessions(**kwargs)
+            print(json.dumps(result,ensure_ascii=False,indent=2))
+            return 0 if result.get('ok') else 1
         excludes=snapshot_excludes(a.state_dir/'config.json')
         paths=[Path(x) for x in a.paths] if a.paths else inventory(a.root)+moved_roots()+primary_roots(a.state_dir/'config.json')
         if not a.paths:
