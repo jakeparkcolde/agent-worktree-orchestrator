@@ -74,6 +74,12 @@ ANSI_ESCAPE_RE = re.compile(
     r'\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))'
 )
 PROMPT_LINE_RE = re.compile(r'^\s*[>❯›](.*)$')
+AGY_EMPTY_PROMPT_PLACEHOLDERS = frozenset({
+    'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+    'Plan mode: read-only, will propose a plan before editing (shift+tab to cycle)',
+    'Review mode: confirm edits and commands (shift+tab to cycle)',
+    'Ask before edits (shift+tab to cycle)',
+})
 UUID_RE = re.compile(
     r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 )
@@ -365,7 +371,10 @@ def _is_personal_desk(info: dict[str, Any], ls_entry: dict[str, Any]) -> bool:
     return False
 
 
-def _inspect_screen(raw_text: str) -> tuple[str, str | None, str | None]:
+def _inspect_screen(
+    raw_text: str,
+    app: str | None = None,
+) -> tuple[str, str | None, str | None]:
     """Strip ANSI, hash text, and check last 25 lines for open prompt / unsent draft.
 
     Returns (clean_text, skip_reason, detail).
@@ -385,6 +394,11 @@ def _inspect_screen(raw_text: str) -> tuple[str, str | None, str | None]:
         if m:
             remainder = m.group(1).strip()
             if remainder:
+                if (
+                    app in (None, 'antigravity')
+                    and remainder in AGY_EMPTY_PROMPT_PLACEHOLDERS
+                ):
+                    break
                 return clean_text, 'unsent_draft', 'non-empty text on prompt line'
             break
 
@@ -597,13 +611,18 @@ def resolve_resume_info(
         if isinstance(claude_session, dict):
             sid = claude_session.get('sessionId')
             if isinstance(sid, str) and sid.strip():
-                session_id = sid.strip()
+                candidate_sid = sid.strip()
+                if '/' in candidate_sid or '\\' in candidate_sid:
+                    return None
+                session_id = candidate_sid
                 source = 'claude_session_file'
 
         if session_id is None:
             for argv in argv_sources:
                 val = _extract_flag_value(argv, ('--resume', '--session-id'))
-                if val:
+                if val is not None:
+                    if not val or '/' in val or '\\' in val:
+                        return None
                     session_id = val
                     source = 'argv'
                     break
@@ -624,19 +643,25 @@ def resolve_resume_info(
             else:
                 return None
 
+        if not session_id or '/' in session_id or '\\' in session_id:
+            return None
+
         session_file = home / '.claude' / 'sessions' / f'{fg_pid}.json'
         projects_dir = home / '.claude' / 'projects'
         verified = False
-        if session_file.is_file():
-            if claude_session is None or claude_session.get('sessionId') in (None, session_id):
-                verified = True
+        if (
+            session_file.is_file()
+            and isinstance(claude_session, dict)
+            and claude_session.get('sessionId') == session_id
+        ):
+            verified = True
         if not verified and lsof_jsonl is not None and lsof_jsonl.is_file():
             verified = True
         if not verified and projects_dir.is_dir():
             target_name = f'{session_id}.jsonl'
             try:
-                for candidate in projects_dir.rglob(target_name):
-                    if candidate.is_file():
+                for candidate in projects_dir.rglob('*.jsonl'):
+                    if candidate.name == target_name and candidate.is_file():
                         verified = True
                         break
             except OSError:
@@ -682,22 +707,20 @@ def resolve_resume_info(
             if not rollout_path.is_file():
                 return None
         else:
-            p_cand = Path(resume_id).expanduser()
-            if p_cand.is_file():
-                rollout_path = p_cand
-            elif sessions_dir.is_dir():
-                matches: list[Path] = []
-                try:
-                    for cand in sessions_dir.rglob('*.jsonl'):
-                        if resume_id in cand.name and cand.is_file():
-                            matches.append(cand)
-                except OSError:
-                    matches = []
-                if not matches:
-                    return None
-                rollout_path = max(matches, key=lambda x: x.stat().st_mtime)
-            else:
+            if not resume_id or '/' in resume_id or '\\' in resume_id:
                 return None
+            if not sessions_dir.is_dir():
+                return None
+            matches: list[Path] = []
+            try:
+                for cand in sessions_dir.rglob('*.jsonl'):
+                    if resume_id in cand.name and cand.is_file():
+                        matches.append(cand)
+            except OSError:
+                matches = []
+            if len(matches) != 1:
+                return None
+            rollout_path = matches[0]
 
         return {
             'resume_id': resume_id,
@@ -799,7 +822,10 @@ def append_ledger_entry(
 ) -> None:
     """Append one row to the resume ledger with flush + fsync (never truncates)."""
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    needs_header = (not ledger_path.exists()) or ledger_path.stat().st_size == 0
+    try:
+        needs_header = ledger_path.stat().st_size == 0
+    except OSError:
+        needs_header = True
     row = (
         '| '
         + ' | '.join(
@@ -945,10 +971,13 @@ def format_inbox_log_line(
 def append_inbox_log_line(inbox_log_path: Path, line: str) -> None:
     inbox_log_path.parent.mkdir(parents=True, exist_ok=True)
     needs_leading_newline = False
-    if inbox_log_path.exists() and inbox_log_path.stat().st_size > 0:
-        with inbox_log_path.open('rb') as rf:
-            rf.seek(-1, os.SEEK_END)
-            needs_leading_newline = rf.read(1) != b'\n'
+    try:
+        if inbox_log_path.stat().st_size > 0:
+            with inbox_log_path.open('rb') as rf:
+                rf.seek(-1, os.SEEK_END)
+                needs_leading_newline = rf.read(1) != b'\n'
+    except OSError:
+        needs_leading_newline = False
     with inbox_log_path.open('a', encoding='utf-8') as f:
         if needs_leading_newline:
             f.write('\n')
@@ -957,15 +986,17 @@ def append_inbox_log_line(inbox_log_path: Path, line: str) -> None:
         os.fsync(f.fileno())
 
 
-def _is_shell_root(info: dict[str, Any]) -> bool:
-    root_argv = info.get('argv')
-    if not isinstance(root_argv, list) or not root_argv:
+def _argv_is_shell(argv: Any) -> bool:
+    if not isinstance(argv, list) or not argv:
         return False
-    first = str(root_argv[0] or '').strip()
+    first = str(argv[0] or '').strip()
     if not first:
         return False
-    base = os.path.basename(first)
-    return base in SHELL_BASENAMES
+    return os.path.basename(first) in SHELL_BASENAMES
+
+
+def _is_shell_root(info: dict[str, Any]) -> bool:
+    return _argv_is_shell(info.get('argv'))
 
 
 def _count_live_local_panes_in_tab(
@@ -1294,7 +1325,7 @@ def run_close_idle_sessions(
             results.append(item)
             continue
 
-        clean_screen, screen_skip_reason, screen_detail = _inspect_screen(raw_screen)
+        clean_screen, screen_skip_reason, screen_detail = _inspect_screen(raw_screen, app=app)
         screen_hash = hashlib.sha256(clean_screen.encode('utf-8')).hexdigest()
 
         prev_act = activity_state.get(addr)
@@ -1401,6 +1432,10 @@ def run_close_idle_sessions(
                 continue
             close_mode = 'stop_agent_keep_shell'
         else:
+            if _argv_is_shell(fg.get('argv')):
+                item['reason'] = 'fg_is_shell'
+                results.append(item)
+                continue
             tab_live_count = _count_live_local_panes_in_tab(
                 tab_id=tab_id,
                 target_addr=addr,
@@ -1424,21 +1459,42 @@ def run_close_idle_sessions(
             results.append(item)
             continue
 
-        # Final pre-close recheck via fresh `hc get`
+        # Final pre-close recheck via fresh `hc get` and `view.json`
         recheck_ok, fresh_info, recheck_err = _hc_get(hc_bin, addr)
         if not recheck_ok or fresh_info is None:
             item['reason'] = 'recheck_failed'
             item['detail'] = recheck_err
             results.append(item)
             continue
-        _, fresh_state = _extract_status_app_and_state(fresh_info)
+        fresh_app, fresh_state = _extract_status_app_and_state(fresh_info)
         fresh_fg = fresh_info.get('foreground') if isinstance(fresh_info.get('foreground'), dict) else {}
+        fresh_labels = fresh_info.get('labels') if isinstance(fresh_info.get('labels'), dict) else {}
+        fresh_tab_id = str(fresh_labels.get('herdr.tab') or tab_id)
         if (
             fresh_info.get('state') != 'live'
+            or fresh_app != app
             or fresh_state not in ('done', 'idle')
+            or fresh_info.get('pid') != root_pid
             or fresh_fg.get('pid') != fg_pid
+            or fresh_info.get('status_ms') != info.get('status_ms')
         ):
             item['reason'] = 'recheck_changed'
+            results.append(item)
+            continue
+        if close_mode == 'kill_pane_no_shell' and _argv_is_shell(fresh_fg.get('argv')):
+            item['reason'] = 'fg_is_shell'
+            results.append(item)
+            continue
+
+        try:
+            fresh_selected_tab = load_selected_tab(view_json)
+        except RuntimeError as e:
+            item['reason'] = 'recheck_view_failed'
+            item['detail'] = str(e)
+            results.append(item)
+            continue
+        if fresh_selected_tab and (tab_id == fresh_selected_tab or fresh_tab_id == fresh_selected_tab):
+            item['reason'] = 'selected_tab'
             results.append(item)
             continue
 

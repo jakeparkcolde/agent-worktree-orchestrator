@@ -1067,6 +1067,491 @@ sys.exit(k.main([
         self.assertEqual(kills, [])
         self.assertFalse(self.ledger.exists())
 
+    # 9. P2 #1: Claude corrupt/mismatched session JSON + glob injection + path separator rejected
+    def test_claude_corrupt_session_and_glob_injection_rejected(self):
+        real_uuid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1'
+        proj_file = self.home / '.claude' / 'projects' / 'projA' / f'{real_uuid}.jsonl'
+        proj_file.parent.mkdir(parents=True, exist_ok=True)
+        proj_file.write_text('{}\n', encoding='utf-8')
+        old_ts = NOW_TS - 8 * 3600.0
+        os.utime(proj_file, (old_ts, old_ts))
+
+        cs_dir = self.home / '.claude' / 'sessions'
+        cs_dir.mkdir(parents=True, exist_ok=True)
+        # Corrupt JSON on disk -> claude_session is None while session_file.is_file() is True
+        (cs_dir / '11001.json').write_text('{corrupt json', encoding='utf-8')
+        # Valid JSON with null sessionId -> must NOT bypass verification
+        (cs_dir / '11002.json').write_text(
+            json.dumps({'pid': 11002, 'sessionId': None, 'status': 'idle'}),
+            encoding='utf-8',
+        )
+        # Corrupt JSON on disk, but argv gives exact real UUID present in projects_dir -> legitimately verified
+        (cs_dir / '11005.json').write_text('{corrupt json', encoding='utf-8')
+
+        panes = [
+            self._make_pane('t911', app='claude-code', fg_pid=11001, fg_argv=['claude', '--resume', '*']),
+            self._make_pane('t912', app='claude-code', fg_pid=11002, fg_argv=['claude', '--resume', '?*']),
+            self._make_pane('t913', app='claude-code', fg_pid=11003, fg_argv=['claude', '--resume', '../evil']),
+            self._make_pane('t914', app='claude-code', fg_pid=11004, fg_argv=['claude', '--resume', r'a\b']),
+            self._make_pane('t915', app='claude-code', fg_pid=11005, fg_argv=['claude', '--resume', real_uuid]),
+        ]
+        self._set_hc_state({
+            'ls': [p[0] for p in panes],
+            'get': {p[0]['address']: p[1] for p in panes},
+            'read': {p[0]['address']: '❯\xa0\n' for p in panes},
+        })
+
+        report = self._run(dry_run=True)
+        by_addr = {r['address']: r for r in report['results']}
+        self.assertEqual(by_addr['t911']['reason'], 'no_resume_id')
+        self.assertEqual(by_addr['t912']['reason'], 'no_resume_id')
+        self.assertEqual(by_addr['t913']['reason'], 'no_resume_id')
+        self.assertEqual(by_addr['t914']['reason'], 'no_resume_id')
+        self.assertEqual(by_addr['t915']['status'], 'would_close')
+        self.assertEqual(by_addr['t915']['resume_id'], real_uuid)
+
+        # Direct call with mismatched sessionId in claude_session dict vs argv must not trust session_file
+        (cs_dir / '11006.json').write_text(
+            json.dumps({'pid': 11006, 'sessionId': 'other-id', 'status': 'idle'}),
+            encoding='utf-8',
+        )
+        res_mismatch = idle.resolve_resume_info(
+            app='claude-code',
+            info={'foreground': {'argv': ['claude', '--resume', 'missing-id']}, 'argv': []},
+            fg_pid=11006,
+            cwd='/tmp',
+            home=self.home,
+            lsof_bin=self.lsof_bin,
+            claude_session={'pid': 11006, 'sessionId': None},
+        )
+        self.assertIsNone(res_mismatch)
+
+    # 10. Claude lsof_project_jsonl fallback & multiple .jsonl ambiguous rejection
+    def test_claude_lsof_project_jsonl_fallback_and_ambiguous_rejected(self):
+        u1 = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1'
+        u2 = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc2'
+        p1 = self.home / '.claude' / 'projects' / 'projA' / f'{u1}.jsonl'
+        p2 = self.home / '.claude' / 'projects' / 'projA' / f'{u2}.jsonl'
+        p1.parent.mkdir(parents=True, exist_ok=True)
+        p1.write_text('{}\n', encoding='utf-8')
+        p2.write_text('{}\n', encoding='utf-8')
+
+        panes = [
+            self._make_pane('t921', app='claude-code', fg_pid=12001, fg_argv=['claude']),
+            self._make_pane('t922', app='claude-code', fg_pid=12002, fg_argv=['claude']),
+        ]
+        self._set_hc_state({
+            'ls': [p[0] for p in panes],
+            'get': {p[0]['address']: p[1] for p in panes},
+            'read': {p[0]['address']: '❯\xa0\n' for p in panes},
+        })
+        lsof_bin = _make_fake_lsof(
+            self.base,
+            {
+                12001: [str(p1)],
+                12002: [str(p1), str(p2)],
+            },
+        )
+        report = self._run(dry_run=True, lsof_bin=lsof_bin)
+        by_addr = {r['address']: r for r in report['results']}
+        self.assertEqual(by_addr['t921']['status'], 'would_close')
+        self.assertEqual(by_addr['t921']['resume_source'], 'lsof_project_jsonl')
+        self.assertEqual(by_addr['t921']['resume_id'], u1)
+        self.assertEqual(by_addr['t922']['reason'], 'no_resume_id')
+        self.assertEqual([x['address'] for x in report['skipped_no_id']], ['t922'])
+
+    # 11. AGY lsof_brain single UUID fallback & multiple presence / conversations.db ambiguous rejection
+    def test_agy_lsof_brain_fallback_and_ambiguous_presence_or_db_rejected(self):
+        u1 = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1'
+        u2 = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd2'
+        self._create_agy_brain(u1)
+        self._create_agy_brain(u2)
+        old_ts = NOW_TS - 8 * 3600.0
+        for uid in (u1, u2):
+            db = self.home / '.gemini' / 'antigravity-cli' / 'conversations' / f'{uid}.db'
+            db.parent.mkdir(parents=True, exist_ok=True)
+            db.write_bytes(b'sqlite')
+            os.utime(db, (old_ts, old_ts))
+
+        panes = [
+            self._make_pane('t931', app='antigravity', fg_pid=13001, fg_argv=['agy']),
+            self._make_pane('t932', app='antigravity', fg_pid=13002, fg_argv=['agy']),
+            self._make_pane('t933', app='antigravity', fg_pid=13003, fg_argv=['agy']),
+        ]
+        self._set_hc_state({
+            'ls': [p[0] for p in panes],
+            'get': {p[0]['address']: p[1] for p in panes},
+            'read': {p[0]['address']: '>\n' for p in panes},
+        })
+        lsof_bin = _make_fake_lsof(
+            self.base,
+            {
+                13001: [f'{self.home}/.gemini/antigravity-cli/brain/{u1}/notes.md'],
+                13002: [
+                    f'{self.home}/.gemini/antigravity-cli/presence/{u1}.lock',
+                    f'{self.home}/.gemini/antigravity-cli/presence/{u2}.lock',
+                    f'{self.home}/.gemini/antigravity-cli/conversations/{u1}.db',
+                ],
+                13003: [
+                    f'{self.home}/.gemini/antigravity-cli/conversations/{u1}.db',
+                    f'{self.home}/.gemini/antigravity-cli/conversations/{u2}.db',
+                    f'{self.home}/.gemini/antigravity-cli/brain/{u1}',
+                ],
+            },
+        )
+        report = self._run(dry_run=True, lsof_bin=lsof_bin)
+        by_addr = {r['address']: r for r in report['results']}
+        self.assertEqual(by_addr['t931']['status'], 'would_close')
+        self.assertEqual(by_addr['t931']['resume_source'], 'lsof_brain')
+        self.assertEqual(by_addr['t931']['resume_id'], u1)
+        self.assertEqual(by_addr['t932']['reason'], 'no_resume_id')
+        self.assertEqual(by_addr['t933']['reason'], 'no_resume_id')
+
+    # 12. P2 #3: Codex argv multiple rollout match ambiguous rejection & path separator rejection
+    def test_codex_argv_ambiguous_rollout_and_path_separator_rejected(self):
+        sdir = self.home / '.codex' / 'sessions' / '2026' / '12' / '05'
+        sdir.mkdir(parents=True, exist_ok=True)
+        old_ts = NOW_TS - 8 * 3600.0
+        f1 = sdir / 'rollout-2026-12-05T01-00-00-sharedtag-1.jsonl'
+        f2 = sdir / 'rollout-2026-12-05T02-00-00-sharedtag-2.jsonl'
+        for f in (f1, f2):
+            f.write_text('{}\n', encoding='utf-8')
+            os.utime(f, (old_ts, old_ts))
+
+        panes = [
+            self._make_pane('t941', app='codex', fg_pid=14001, fg_argv=['codex', 'resume', 'sharedtag']),
+            self._make_pane('t942', app='codex', fg_pid=14002, fg_argv=['codex', 'resume', 'sharedtag-1']),
+            self._make_pane('t943', app='codex', fg_pid=14003, fg_argv=['codex', 'resume', str(f1)]),
+            self._make_pane('t944', app='codex', fg_pid=14004, fg_argv=['codex', 'resume', r'a\b']),
+        ]
+        self._set_hc_state({
+            'ls': [p[0] for p in panes],
+            'get': {p[0]['address']: p[1] for p in panes},
+            'read': {p[0]['address']: '>\n' for p in panes},
+        })
+        report = self._run(dry_run=True)
+        by_addr = {r['address']: r for r in report['results']}
+        self.assertEqual(by_addr['t941']['reason'], 'no_resume_id')
+        self.assertEqual(by_addr['t942']['status'], 'would_close')
+        self.assertEqual(by_addr['t942']['resume_id'], 'sharedtag-1')
+        self.assertEqual(by_addr['t943']['reason'], 'no_resume_id')
+        self.assertEqual(by_addr['t944']['reason'], 'no_resume_id')
+
+    # 13. P2 #2 & P3 #2: Pre-close recheck TOCTOU (status_ms / app / root_pid / view.json tab switch & corruption)
+    def test_recheck_toctou_status_ms_app_root_pid_and_view_json_tab_switch(self):
+        c1 = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1'
+        c2 = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2'
+        c3 = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee3'
+        c4 = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee4'
+        c5 = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee5'
+        for cid in (c1, c2, c3, c4, c5):
+            self._create_agy_brain(cid)
+
+        ls1, g1_first = self._make_pane('t951', hours_ago=8.0, root_pid=1501, fg_pid=1511, fg_argv=['agy', '--conversation', c1])
+        _, g1_second = self._make_pane('t951', hours_ago=1.0, root_pid=1501, fg_pid=1511, fg_argv=['agy', '--conversation', c1])
+
+        ls2, g2_first = self._make_pane('t952', app='antigravity', hours_ago=8.0, root_pid=1502, fg_pid=1512, fg_argv=['agy', '--conversation', c2])
+        _, g2_second = self._make_pane('t952', app='claude-code', hours_ago=8.0, root_pid=1502, fg_pid=1512, fg_argv=['agy', '--conversation', c2])
+
+        ls3, g3_first = self._make_pane('t953', hours_ago=8.0, root_pid=1503, fg_pid=1513, fg_argv=['agy', '--conversation', c3])
+        _, g3_second = self._make_pane('t953', hours_ago=8.0, root_pid=1599, fg_pid=1513, fg_argv=['agy', '--conversation', c3])
+
+        self._set_hc_state({
+            'ls': [ls1, ls2, ls3],
+            'get': {'t951': g1_first, 't952': g2_first, 't953': g3_first},
+            'get_seq': {
+                't951': [g1_first, g1_second],
+                't952': [g2_first, g2_second],
+                't953': [g3_first, g3_second],
+            },
+            'read': {'t951': '>\n', 't952': '>\n', 't953': '>\n'},
+        })
+        kills: list[tuple[int, int]] = []
+        report = self._run(
+            dry_run=False,
+            apply=True,
+            kill_fn=lambda pid, sig: kills.append((pid, sig)),
+        )
+        by_addr = {r['address']: r for r in report['results']}
+        self.assertEqual(by_addr['t951']['reason'], 'recheck_changed')
+        self.assertEqual(by_addr['t952']['reason'], 'recheck_changed')
+        self.assertEqual(by_addr['t953']['reason'], 'recheck_changed')
+        self.assertEqual(report['closed_count'], 0)
+        self.assertEqual(kills, [])
+        self.assertFalse(self.ledger.exists())
+
+        # view.json switches active tab to target pane's tab right before close
+        ls4, g4 = self._make_pane('t954', hours_ago=8.0, root_pid=1504, fg_pid=1514, tab='tb_other', fg_argv=['agy', '--conversation', c4])
+        self._set_hc_state({
+            'ls': [ls4],
+            'get': {'t954': g4},
+            'read': {'t954': '>\n'},
+        })
+        orig_hc_get = idle._hc_get
+        get_calls = {'n': 0}
+
+        def switching_hc_get(hc_bin, addr):
+            get_calls['n'] += 1
+            if addr == 't954' and get_calls['n'] == 2:
+                self.view_json.write_text(
+                    json.dumps({'active': 'sp_active', 'spaces': {'sp_active': 'tb_other'}}),
+                    encoding='utf-8',
+                )
+            return orig_hc_get(hc_bin, addr)
+
+        with mock.patch.object(idle, '_hc_get', side_effect=switching_hc_get):
+            r_tab = self._run(
+                dry_run=False,
+                apply=True,
+                kill_fn=lambda pid, sig: kills.append((pid, sig)),
+            )
+        self.assertEqual(r_tab['closed_count'], 0)
+        self.assertEqual(r_tab['results'][0]['reason'], 'selected_tab')
+        self.assertEqual(kills, [])
+        self.assertFalse(self.ledger.exists())
+
+        # Corrupt view.json during pre-close recheck must fail closed
+        self.view_json.write_text(
+            json.dumps({'active': 'sp_active', 'spaces': {'sp_active': 'tb_selected'}}),
+            encoding='utf-8',
+        )
+        ls5, g5 = self._make_pane('t955', hours_ago=8.0, root_pid=1505, fg_pid=1515, tab='tb_other', fg_argv=['agy', '--conversation', c5])
+        self._set_hc_state({
+            'ls': [ls5],
+            'get': {'t955': g5},
+            'read': {'t955': '>\n'},
+        })
+        get_calls_corrupt = {'n': 0}
+
+        def corrupting_hc_get(hc_bin, addr):
+            get_calls_corrupt['n'] += 1
+            if addr == 't955' and get_calls_corrupt['n'] == 2:
+                self.view_json.write_text('{broken view', encoding='utf-8')
+            return orig_hc_get(hc_bin, addr)
+
+        with mock.patch.object(idle, '_hc_get', side_effect=corrupting_hc_get):
+            r_corrupt = self._run(
+                dry_run=False,
+                apply=True,
+                kill_fn=lambda pid, sig: kills.append((pid, sig)),
+            )
+        self.assertEqual(r_corrupt['closed_count'], 0)
+        self.assertEqual(r_corrupt['results'][0]['reason'], 'recheck_view_failed')
+        self.assertEqual(kills, [])
+        self.assertFalse(self.ledger.exists())
+
+    # 14. P3 #1: kill_pane_no_shell skips missing herdr.tab and shell fg_argv[0]
+    def test_kill_pane_no_shell_missing_tab_and_fg_shell_skipped(self):
+        c1 = 'ffffffff-ffff-4fff-8fff-fffffffffff1'
+        c2 = 'ffffffff-ffff-4fff-8fff-fffffffffff2'
+        c3 = 'ffffffff-ffff-4fff-8fff-fffffffffff3'
+        for cid in (c1, c2, c3):
+            self._create_agy_brain(cid)
+
+        # Missing herdr.tab on sole-agent pane
+        ls1, g1 = self._make_pane(
+            't961',
+            root_pid=1601,
+            fg_pid=1601,
+            root_argv=['agy', '--conversation', c1],
+            fg_argv=['agy', '--conversation', c1],
+            tab='',
+        )
+        g1['labels'].pop('herdr.tab', None)
+
+        # Two panes in same tab, but t962 has fg_argv[0] == '/bin/zsh' (shell!)
+        ls2, g2 = self._make_pane(
+            't962',
+            root_pid=1602,
+            fg_pid=1602,
+            root_argv=['/bin/zsh', '-l'],
+            fg_argv=['/bin/zsh', '-l'],
+            tab='tb_shared',
+        )
+        ls3, g3 = self._make_pane(
+            't963',
+            root_pid=1603,
+            fg_pid=1603,
+            root_argv=['agy', '--conversation', c3],
+            fg_argv=['agy', '--conversation', c3],
+            tab='tb_shared',
+        )
+
+        self._set_hc_state({
+            'ls': [ls1, ls2, ls3],
+            'get': {'t961': g1, 't962': g2, 't963': g3},
+            'read': {'t961': '>\n', 't962': '>\n', 't963': '>\n'},
+        })
+        lsof_bin = _make_fake_lsof(
+            self.base,
+            {
+                1602: [f'{self.home}/.gemini/antigravity-cli/presence/{c2}.lock'],
+            },
+        )
+        report = self._run(dry_run=False, apply=True, lsof_bin=lsof_bin)
+        by_addr = {r['address']: r for r in report['results']}
+        self.assertEqual(by_addr['t961']['reason'], 'sole_pane_no_shell')
+        self.assertEqual(by_addr['t962']['reason'], 'fg_is_shell')
+        # t963 is still in tb_shared with live t962 -> eligible and closed
+        self.assertEqual(by_addr['t963']['status'], 'closed')
+        self.assertEqual(by_addr['t963']['close_mode'], 'kill_pane_no_shell')
+        kill_cmds = [c for c in self._hc_calls() if c and c[0] == 'kill']
+        self.assertEqual(kill_cmds, [['kill', 't963']])
+
+    # 15. AGY default empty placeholder -> no_resume_id (not unsent_draft); pasted draft -> unsent_draft
+    def test_agy_empty_placeholder_vs_pasted_draft(self):
+        c_ok = '12121212-1212-4121-8121-121212121212'
+        self._create_agy_brain(c_ok)
+        claude_id = '12121212-1212-4121-8121-121212121213'
+        cp = self.home / '.claude' / 'projects' / 'projA' / f'{claude_id}.jsonl'
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        cp.write_text('{}\n', encoding='utf-8')
+
+        panes = [
+            # 0-turn AGY idle pane with default placeholder & no resume ID -> skipped as no_resume_id
+            self._make_pane('t971', app='antigravity', status_state='idle', fg_pid=17001, fg_argv=['agy']),
+            # AGY pane with real pasted text draft -> protected as unsent_draft
+            self._make_pane('t972', app='antigravity', status_state='done', fg_pid=17002, fg_argv=['agy', '--conversation', c_ok]),
+            # AGY pane with extra user text appended to placeholder -> protected as unsent_draft
+            self._make_pane('t973', app='antigravity', status_state='done', fg_pid=17003, fg_argv=['agy', '--conversation', c_ok]),
+            # Non-AGY pane with same placeholder text -> protected as unsent_draft
+            self._make_pane('t974', app='claude-code', status_state='done', fg_pid=17004, fg_argv=['claude', '--resume', claude_id]),
+        ]
+        self._set_hc_state({
+            'ls': [p[0] for p in panes],
+            'get': {p[0]['address']: p[1] for p in panes},
+            'read': {
+                't971': '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n',
+                't972': '> [Pasted text #1 +25 lines]\n',
+                't973': '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle) hello\n',
+                't974': '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n',
+            },
+        })
+        report = self._run(dry_run=True)
+        by_addr = {r['address']: r for r in report['results']}
+        self.assertEqual(by_addr['t971']['reason'], 'no_resume_id')
+        self.assertEqual([x['address'] for x in report['skipped_no_id']], ['t971'])
+        self.assertEqual(by_addr['t972']['reason'], 'unsent_draft')
+        self.assertEqual(by_addr['t973']['reason'], 'unsent_draft')
+        self.assertEqual(by_addr['t974']['reason'], 'unsent_draft')
+
+    # 16. Ledger cell escaping, inbox-log N/A fallback, consecutive --apply screen change protection
+    def test_ledger_escaping_inbox_na_fallback_and_consecutive_apply_screen_change(self):
+        esc_ledger = self.base / 'escaped_ledger.md'
+        idle.append_ledger_entry(
+            esc_ledger,
+            closed_at_kst='2026-12-06 15:00 KST',
+            address='t980',
+            agent='antigravity',
+            label_where='A | B\nLine2',
+            tab_id='tb|1',
+            cwd='/tmp/dir|name\r\nx',
+            resume_id='id-1',
+            close_mode='stop_agent_keep_shell',
+            resume_command='cd /tmp && echo "a|b\nc"',
+        )
+        lines = esc_ledger.read_text(encoding='utf-8').splitlines()
+        # Header (4 lines: title, blank, col header, sep) + 1 data row = 5 lines total (no stray newlines!)
+        self.assertEqual(len(lines), 5)
+        data_row = lines[-1]
+        self.assertIn(r'A \| B Line2', data_row)
+        self.assertIn(r'tb\|1', data_row)
+        self.assertIn(r'/tmp/dir\|name x', data_row)
+        self.assertIn(r'echo "a\|b c"', data_row)
+
+        # format_inbox_log_line N/A fallback
+        na_line = idle.format_inbox_log_line(
+            now_ts=NOW_TS,
+            closed_count=2,
+            mem_before=None,
+            mem_after=None,
+            ledger_path=esc_ledger,
+        )
+        self.assertIn('swap N/A', na_line)
+        self.assertIn('메모리 여유 N/A', na_line)
+
+        pct_only_line = idle.format_inbox_log_line(
+            now_ts=NOW_TS,
+            closed_count=1,
+            mem_before={'free_pct': 70.0, 'swap_used_gb': None},
+            mem_after={'free_pct': 75.0, 'swap_used_gb': None},
+            ledger_path=esc_ledger,
+        )
+        self.assertIn('swap N/A', pct_only_line)
+        self.assertIn('메모리 여유 70%→75%', pct_only_line)
+
+        # Consecutive --apply runs: screen change recorded in idle-session-activity.json protects pane
+        c_act = '13131313-1313-4131-8131-131313131313'
+        self._create_agy_brain(c_act, mtime_hours_ago=12.0)
+        act_state = self.base / 'act_state'
+        act_state.mkdir()
+        act_ledger = act_state / 'ledger.md'
+        # status_ms is 7h before NOW_TS -> at run 1 (NOW_TS - 4h), pane is only 3h idle (below_threshold)
+        ls_a, g_a = self._make_pane('t981', hours_ago=7.0, fg_pid=18001, fg_argv=['agy', '--conversation', c_act])
+        self._set_hc_state({
+            'ls': [ls_a],
+            'get': {'t981': g_a},
+            'read': {'t981': 'output v1\n>\n'},
+        })
+        kills: list[tuple[int, int]] = []
+
+        # Run 1 (apply): below threshold -> not closed, but records screen hash v1
+        r1 = self._run(
+            dry_run=False,
+            apply=True,
+            now=NOW_TS - 4.0 * 3600.0,
+            state_dir=act_state,
+            ledger_path=act_ledger,
+            kill_fn=lambda pid, sig: kills.append((pid, sig)),
+        )
+        self.assertEqual(r1['closed_count'], 0)
+        self.assertEqual(r1['results'][0]['reason'], 'below_threshold')
+        self.assertTrue((act_state / idle.ACTIVITY_STATE_FILENAME).is_file())
+
+        # Screen content changes before Run 2 (at NOW_TS, status_ms is 7h old >= 6h)
+        self._set_hc_state({
+            'ls': [ls_a],
+            'get': {'t981': g_a},
+            'read': {'t981': 'output v2 changed\n>\n'},
+        })
+        r2 = self._run(
+            dry_run=False,
+            apply=True,
+            now=NOW_TS,
+            state_dir=act_state,
+            ledger_path=act_ledger,
+            kill_fn=lambda pid, sig: kills.append((pid, sig)),
+        )
+        self.assertEqual(r2['closed_count'], 0)
+        self.assertEqual(r2['results'][0]['reason'], 'recent_screen_activity')
+        self.assertEqual(kills, [])
+
+        # Run 3 (2 hours later, same screen v2): still within 6h of changed_at -> protected
+        r3 = self._run(
+            dry_run=False,
+            apply=True,
+            now=NOW_TS + 2.0 * 3600.0,
+            state_dir=act_state,
+            ledger_path=act_ledger,
+            kill_fn=lambda pid, sig: kills.append((pid, sig)),
+        )
+        self.assertEqual(r3['closed_count'], 0)
+        self.assertEqual(r3['results'][0]['reason'], 'recent_screen_activity')
+        self.assertEqual(kills, [])
+
+        # Run 4 (6.5 hours after screen change, unchanged screen v2): now eligible and closed
+        r4 = self._run(
+            dry_run=False,
+            apply=True,
+            now=NOW_TS + 6.5 * 3600.0,
+            state_dir=act_state,
+            ledger_path=act_ledger,
+            kill_fn=lambda pid, sig: kills.append((pid, sig)),
+        )
+        self.assertEqual(r4['closed_count'], 1)
+        self.assertEqual(r4['results'][0]['status'], 'closed')
+        self.assertEqual(kills, [(18001, signal.SIGTERM)])
+
 
 if __name__ == '__main__':
     unittest.main()
