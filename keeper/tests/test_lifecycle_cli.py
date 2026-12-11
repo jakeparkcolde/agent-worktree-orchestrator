@@ -21,6 +21,7 @@ if str(KEEPER_DIR) not in sys.path:
     sys.path.insert(0, str(KEEPER_DIR))
 
 import push_monitor as pm
+from gitleaks_support import requires_gitleaks
 
 k = pm.k
 ac = k._sibling('auto_commit')
@@ -414,6 +415,7 @@ class LifecycleCliIntegrationTests(unittest.TestCase):
         self.assertEqual(item_local['behind_ref'], 'main')
         self.assertIn('behind main 25 commits', item_local['flags'])
 
+    @requires_gitleaks
     def test_snapshot_cli_rotates_oversized_snapshot_log(self):
         repo, _ = _init_repo_with_origin(self.base, 'snaplog')
         (repo / 'note.txt').write_text('changed\n', encoding='utf-8')

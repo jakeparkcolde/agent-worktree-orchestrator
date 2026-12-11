@@ -16,6 +16,7 @@ MODEL = 'jev-1.13.0'
 TIMEOUT = 5
 MAX_REQUEST = 65536
 MAX_RESPONSE = 131072
+MAX_RESPONSE_DEPTH = 32
 SPECIAL = {
     'none': 'No listed candidate fits; this may be a new goal.',
     'ambiguous': 'Insufficient information to choose one candidate.',
@@ -165,6 +166,22 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def json_depth(value):
+    """Container nesting depth, computed iteratively so no recursion limit applies."""
+    deepest, stack = 0, [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, dict):
+            children = item.values()
+        elif isinstance(item, list):
+            children = item
+        else:
+            continue
+        deepest = max(deepest, depth)
+        stack.extend((child, depth + 1) for child in children)
+    return deepest
+
+
 def call_jev(payload, key):
     """One fixed-endpoint request, no retries, bounded body and socket timeout."""
     data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
@@ -177,7 +194,10 @@ def call_jev(payload, key):
             raw = response.read(MAX_RESPONSE + 1)
         if len(raw) > MAX_RESPONSE:
             raise AdviceError('response_limit')
-        return json.loads(raw)
+        parsed = json.loads(raw)
+        if json_depth(parsed) > MAX_RESPONSE_DEPTH:
+            raise AdviceError('malformed_response')
+        return parsed
     except urllib.error.HTTPError as exc:
         code = exc.code
         exc.close()

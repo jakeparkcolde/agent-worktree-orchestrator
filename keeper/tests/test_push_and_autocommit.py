@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import auto_commit as ac
 import push_monitor as pm
 import roles
+from gitleaks_support import requires_gitleaks
 
 k = pm.k
 
@@ -357,6 +358,7 @@ class PushMonitorTests(unittest.TestCase):
         _git(repo, 'add', filename)
         _git(repo, 'commit', '-qm', msg, env=self._date_env(commit_date))
 
+    @requires_gitleaks
     def test_thresholds_local_only_and_frozen(self):
         below = self._make_repo('below-repo')
         for i in range(3):
@@ -435,6 +437,7 @@ class PushMonitorTests(unittest.TestCase):
         self.assertIn('[푸시 가능]', msg)
         self.assertIn('→ "1, 2번 푸시해줘"로 승인해 주시면 사전 재확인 후 실행합니다.', msg)
 
+    @requires_gitleaks
     def test_diverged_secret_env_oversized_and_missing_gitleaks(self):
         # Diverged (behind > 0)
         diverged = self._make_repo('diverged-repo')
@@ -563,6 +566,7 @@ class PushMonitorTests(unittest.TestCase):
         sent = json.loads(self.send_log.read_text(encoding='utf-8'))
         self.assertEqual(len(sent), 2)
 
+    @requires_gitleaks
     def test_permissive_gitleaks_toml_in_repo_cannot_bypass_secret_scan(self):
         repo = self._make_repo('bypass-attempt')
         # Add permissive .gitleaks.toml that would allowlist every path if gitleaks loaded repo config
@@ -590,6 +594,7 @@ class PushMonitorTests(unittest.TestCase):
         self.assertTrue(item['scan']['gitleaks_findings'])
         self.assertIsNone(item['scan']['scan_error'])
 
+    @requires_gitleaks
     def test_diverged_repo_with_env_only_on_origin_main_is_diverged_not_blocked(self):
         repo = self._make_repo('diverged-origin-env')
         # Advance origin/main with a .env file on remote side only
@@ -847,6 +852,7 @@ class AutoCommitTests(unittest.TestCase):
         sent = json.loads(self.send_log.read_text(encoding='utf-8'))
         self.assertEqual(len(sent), 1)
 
+    @requires_gitleaks
     def test_tier3_isolated_autosave_invariants_secrets_dedupe_and_prune(self):
         wt = self._make_wt('wt-autosave', owner='t563')
         (wt / 'safe.txt').write_text('important work\n', encoding='utf-8')
@@ -1031,6 +1037,7 @@ class AutoCommitTests(unittest.TestCase):
         self.assertIn('hc ls failed', s_hc_err['results'][0]['reason'])
         self.assertEqual(_git(self.repo, 'for-each-ref', 'refs/heads/wip/auto-save/'), b'')
 
+    @requires_gitleaks
     def test_checked_out_autosave_ref_never_mutated_or_pruned(self):
         wt = self._make_wt('wt-protected', owner='t563')
         (wt / 'work.txt').write_text('version 1\n', encoding='utf-8')
@@ -1126,6 +1133,7 @@ class AutoCommitTests(unittest.TestCase):
         self.assertEqual(summary['results'][0]['tier'], 2)
         self.assertEqual(summary['results'][0]['status'], 'eligible-nudge')
 
+    @requires_gitleaks
     def test_sanitize_slug_korean_collision_free_and_unborn_head_empty_tree(self):
         s_a = ac.sanitize_slug('demo-repo', '기능-가나다')
         s_b = ac.sanitize_slug('demo-repo', '기능-라마바')

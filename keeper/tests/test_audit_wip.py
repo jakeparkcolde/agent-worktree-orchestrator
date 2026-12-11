@@ -11,8 +11,10 @@ from unittest import mock
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import audit_wip
+from gitleaks_support import requires_gitleaks
 
 class AuditTests(unittest.TestCase):
+    @requires_gitleaks
     def test_report_before_deletion_and_other_refs_preserved(self):
         with tempfile.TemporaryDirectory(prefix='keeper-audit-test-') as d:
             repo=Path(d)/'repo'; repo.mkdir(); report=Path(d)/'findings.json'
@@ -60,6 +62,7 @@ class AuditTests(unittest.TestCase):
             with mock.patch.object(sys,'argv',['audit_wip','--report',str(report),'--retry-failed']), contextlib.redirect_stdout(io.StringIO()): audit_wip.main()
             self.assertEqual(json.loads(report.read_text())['review_status'],'pending')
 
+    @requires_gitleaks
     def test_unborn_head_is_not_an_inspection_failure(self):
         with tempfile.TemporaryDirectory(prefix='keeper-audit-unborn-') as d:
             repo=Path(d)

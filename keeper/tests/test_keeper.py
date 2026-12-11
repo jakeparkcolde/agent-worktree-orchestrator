@@ -13,6 +13,7 @@ from unittest import mock
 
 spec=importlib.util.spec_from_file_location('keeper',Path(__file__).resolve().parents[1]/'keeper.py')
 k=importlib.util.module_from_spec(spec); spec.loader.exec_module(k)
+from gitleaks_support import requires_gitleaks
 SCRATCH='/private/tmp/claude-502/keeper-snapshot-limits'
 
 def cmd(*args,cwd=None):
@@ -63,6 +64,7 @@ class KeeperTests(unittest.TestCase):
         with mock.patch.object(k,'run',side_effect=fake): item=k.check(self.root,self.ctx)['items'][0]
         self.assertFalse(item['merged']); self.assertEqual(item['behind'],21); self.assertEqual(item['classification'],'D')
         self.assertTrue(any('review passed' in x for x in item['flags'])); self.assertTrue(any('behind' in x for x in item['flags']))
+    @requires_gitleaks
     def test_snapshot_staged_and_working_and_invariants(self):
         p=self.tree('snap'); (p/'한글.txt').write_text('staged'); git(p,'add','한글.txt'); (p/'한글.txt').write_text('working')
         (p/'.env').write_text('TOPSECRET'); (p/'big.bin').write_bytes(b'x')
@@ -76,6 +78,7 @@ class KeeperTests(unittest.TestCase):
         self.assertEqual({x['reason'] for x in result['skipped']},{'secret name','over 50 MB'})
         names=git(p,'ls-tree','-r','--name-only',ref); self.assertNotIn(b'.env',names); self.assertNotIn(b'big.bin',names)
         self.assertEqual(k.nfc('한글.txt'),k.nfc('한글.txt'))
+    @requires_gitleaks
     def test_secret_in_either_version_excluded_from_both_trees(self):
         p=self.tree('secret-content'); f=p/'ordinary.txt'
         f.write_text('aws_access_key_id = '+'AKIA'+'ABCDEFGHIJKLMNOP'+'\n')
@@ -89,6 +92,7 @@ class KeeperTests(unittest.TestCase):
         with mock.patch.object(k,'gitleaks_executable',side_effect=RuntimeError('secret scan unavailable')):
             with self.assertRaisesRegex(RuntimeError,'secret scan unavailable'): k.snapshot(p)
         self.assertEqual(git(p,'for-each-ref','--format=%(refname)','refs/wip/'),b'')
+    @requires_gitleaks
     def test_snapshot_retries_file_changed_after_scan_once(self):
         p=self.tree('changed-once'); source=p/'busy.txt'; source.write_bytes(b'before scan')
         real=k.run; scans=[]
@@ -105,6 +109,7 @@ class KeeperTests(unittest.TestCase):
         self.assertEqual(scans,[b'before scan',b'stable after retry'])
         retry_time.sleep.assert_called_once_with(k.SNAPSHOT_CHANGE_RETRY_DELAY)
         self.assertEqual(git(p,'show',result['ref']+':busy.txt'),scans[-1])
+    @requires_gitleaks
     def test_snapshot_persistent_changes_fail_closed_without_unscanned_blobs(self):
         p=self.tree('always-changed'); source=p/'busy.txt'; source.write_bytes(b'initial version')
         stable=self.tree('stable'); (stable/'safe.txt').write_bytes(b'stable repo')
@@ -134,6 +139,7 @@ class KeeperTests(unittest.TestCase):
         for line in objects.splitlines():
             oid,kind=line.split()
             if kind==b'blob': self.assertNotIn(unscanned,git(p,'cat-file','blob',oid.decode()))
+    @requires_gitleaks
     def test_snapshot_does_not_retry_other_worktree_scan_failures(self):
         for label,response,error in (
             ('failed',(2,b'', ''),'secret scan unavailable: worktree scan failed'),
@@ -152,6 +158,7 @@ class KeeperTests(unittest.TestCase):
                 self.assertEqual(code,1); self.assertEqual(json.loads(output.getvalue())[0]['error'],error)
                 self.assertEqual(len(scans),1); retry_time.sleep.assert_not_called()
                 self.assertEqual(git(p,'for-each-ref','--format=%(refname)','refs/wip/'),b'')
+    @requires_gitleaks
     def test_snapshot_retries_comparison_and_dry_run_changes(self):
         for phase in ('initial comparison','before prescan','final comparison'):
             with self.subTest(phase=phase):
@@ -178,6 +185,7 @@ class KeeperTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'gitleaks missing'): k.gitleaks_executable()
         with mock.patch.object(k.shutil,'which',return_value=None), mock.patch.object(k.os.path,'isfile',return_value=False):
             with self.assertRaisesRegex(RuntimeError,'gitleaks missing'): k.gitleaks_executable()
+    @requires_gitleaks
     def test_snapshot_limits_exclusions_and_tracked_changes(self):
         p=self.tree('limits'); (p/'base.txt').write_text('changed')
         for folder in ('large','budget','excluded'):
@@ -190,11 +198,13 @@ class KeeperTests(unittest.TestCase):
         self.assertEqual(names,['base.txt'])
         self.assertEqual(git(p,'show',result['ref']+':base.txt'),b'changed')
         self.assertEqual({s['reason'] for s in result['skipped']},{'large data folder','excluded by config'})
+    @requires_gitleaks
     def test_budget_skips_folders_before_root_files(self):
         p=self.tree('budget-order'); (p/'folder').mkdir(); (p/'folder'/'small').write_text('1234'); (p/'large').write_text('12345678')
         with mock.patch.object(k,'MAX_SNAPSHOT_BYTES',8): result=k.snapshot(p,dry_run=True)
         self.assertIn('large',{entry['path'] for entry in result['eligible']})
         self.assertEqual([(entry['path'],entry['reason']) for entry in result['skipped']],[('folder','large data folder')])
+    @requires_gitleaks
     def test_snapshot_dry_run_does_not_write_objects_refs_or_index(self):
         p=self.tree('snapshot-dry'); (p/'new').write_text('content')
         common=Path(k.gout(p,'rev-parse','--path-format=absolute','--git-common-dir'))
@@ -203,6 +213,7 @@ class KeeperTests(unittest.TestCase):
             return (git(p,'for-each-ref','--format=%(refname) %(objectname)'), sorted(str(f.relative_to(common/'objects')) for f in (common/'objects').rglob('*') if f.is_file()), index.stat().st_mtime_ns, index.read_bytes())
         before=state(); result=k.snapshot(p,dry_run=True); self.assertEqual(before,state())
         self.assertIn('new',{item['path'] for item in result['eligible']})
+    @requires_gitleaks
     def test_unchanged_head_is_not_scanned_or_snapshotted(self):
         p=self.tree('no-change')
         with mock.patch.object(k,'scan_index',wraps=k.scan_index) as stage, mock.patch.object(k,'prescan_worktree',wraps=k.prescan_worktree) as work:
@@ -210,17 +221,20 @@ class KeeperTests(unittest.TestCase):
         self.assertEqual(result['status'],'nothing beyond HEAD')
         self.assertEqual(work.call_args.args[1],[]); self.assertEqual(stage.call_count,1)
         self.assertEqual(git(p,'for-each-ref','--format=%(refname)','refs/wip/'),b'')
+    @requires_gitleaks
     def test_deletion_makes_snapshot(self):
         p=self.tree('deleted'); (p/'base.txt').unlink()
         result=k.snapshot(p)
         self.assertNotIn(b'base.txt',git(p,'ls-tree','-r','--name-only',result['ref']))
         self.assertIn(b'base.txt',git(p,'ls-tree','-r','--name-only',result['ref']+'^'))
+    @requires_gitleaks
     def test_only_changed_paths_in_scans(self):
         p=self.tree('only-changed'); (p/'base.txt').write_text('changed'); (p/'new').write_text('new')
         with mock.patch.object(k,'prescan_worktree',wraps=k.prescan_worktree) as work:
             result=k.snapshot(p,dry_run=True)
         self.assertEqual(set(work.call_args.args[1]),{'base.txt','new'})
         self.assertEqual(set(result['working_changed']),{'base.txt','new'})
+    @requires_gitleaks
     def test_staged_scan_uses_only_changed_blobs(self):
         p=self.tree('staged-scan'); (p/'changed').write_text('new'); git(p,'add','changed')
         seen=[]; original=k.scan_index
@@ -230,6 +244,7 @@ class KeeperTests(unittest.TestCase):
             return original(path,index)
         with mock.patch.object(k,'scan_index',side_effect=scan_with_git): k.snapshot(p,dry_run=True)
         self.assertEqual(seen,['changed'])
+    @requires_gitleaks
     def test_staged_secret_excludes_both_versions_even_with_other_changes(self):
         p=self.tree('secret-with-other'); f=p/'ordinary.txt'
         f.write_text('aws_access_key_id = '+'AKIA'+'ABCDEFGHIJKLMNOP'+'\n'); git(p,'add','ordinary.txt')
@@ -238,11 +253,13 @@ class KeeperTests(unittest.TestCase):
         for tree in (ref,ref+'^'):
             self.assertNotIn(b'ordinary.txt',git(p,'ls-tree','-r','--name-only',tree))
         self.assertIn(b'other',git(p,'ls-tree','-r','--name-only',ref))
+    @requires_gitleaks
     def test_staged_change_with_worktree_matching_head_is_not_noop(self):
         p=self.tree('staged-only'); (p/'base.txt').write_text('staged'); git(p,'add','base.txt'); (p/'base.txt').write_text('base')
         result=k.snapshot(p)
         self.assertEqual(git(p,'show',result['ref']+':base.txt'),b'base')
         self.assertEqual(git(p,'show',result['ref']+'^:base.txt'),b'staged')
+    @requires_gitleaks
     def test_snapshot_reuses_latest_only_when_both_trees_match(self):
         import datetime
         p=self.tree('dedupe'); (p/'base.txt').write_text('staged'); git(p,'add','base.txt'); (p/'base.txt').write_text('working')
@@ -272,6 +289,7 @@ class KeeperTests(unittest.TestCase):
         (state/'snapshot-latest.json').write_text(json.dumps({'results':[{'path':str(p),'skipped':[{'path':'data','count':12,'bytes':1234,'reason':'large data folder'}]}]}))
         k.write_report(k.check(self.root,self.ctx),state,board)
         self.assertIn('스냅샷 제외 12건, 1,234바이트',board.read_text()); self.assertIn('`data`',board.read_text())
+    @requires_gitleaks
     def test_working_secret_not_written_to_git_object_database(self):
         p=self.tree('working-secret'); value='aws_access_key_id = '+'AKIA'+'ABCDEFGHIJKLMNOP'+'\n'
         (p/'ordinary.txt').write_text(value)
@@ -279,6 +297,7 @@ class KeeperTests(unittest.TestCase):
         result=k.snapshot(p)
         self.assertEqual(result['status'],'nothing beyond HEAD')
         self.assertNotEqual(subprocess.run(['git','-C',str(p),'cat-file','-e',oid],capture_output=True).returncode,0)
+    @requires_gitleaks
     def test_snapshot_does_not_follow_symbolic_wip_ref(self):
         import datetime
         p=self.tree('symbolic-ref'); head=git(p,'rev-parse','HEAD').strip()
@@ -296,6 +315,7 @@ class KeeperTests(unittest.TestCase):
         with mock.patch.object(k,'context',return_value=self.ctx), mock.patch('sys.stdout'):
             self.assertEqual(k.main(['check','--root',str(self.root),'--state-dir',str(state),'--board',str(board),'--dry-run','--close']),0)
         self.assertTrue(p.exists()); self.assertFalse(state.exists()); self.assertFalse(board.exists())
+    @requires_gitleaks
     def test_snapshot_skips_clean_filters(self):
         p=self.tree('filter'); marker=self.base/'filter-ran'
         git(p,'config','filter.keepertest.clean','touch '+str(marker))
@@ -304,6 +324,7 @@ class KeeperTests(unittest.TestCase):
         result=k.snapshot(p)
         self.assertFalse(marker.exists()); self.assertIn('git clean filter',{x['reason'] for x in result['skipped']})
         self.assertNotIn(b'filtered',git(p,'ls-tree','-r','--name-only',result['ref']))
+    @requires_gitleaks
     def test_snapshot_tracked_secret_deletion_and_retention(self):
         import datetime
         (self.repo/'.env').write_text('secret'); (self.repo/'delete-me').write_text('old')
@@ -428,6 +449,7 @@ class KeeperTests(unittest.TestCase):
         item=k.check(self.root,self.ctx)['items'][0]
         self.assertEqual(item['classification'],'D'); self.assertIn('.env.local',item['secret_names'])
         self.assertNotIn('.env',item['secret_names'])
+    @requires_gitleaks
     def test_snapshot_source_and_secret_filenames(self):
         p=self.tree('source-names')
         contents={'src/auth/reset-password/token.ts':'code', 'src/secret/settings.py':'source', '.env.example':'example', '.env.local.example':'example', 'service-secret.json':'secret', 'auth-session.json':'secret', '.env':'secret', '.env.local':'secret', 'private.key':'secret'}
@@ -439,6 +461,7 @@ class KeeperTests(unittest.TestCase):
             self.assertEqual(git(p,'show',ref+'^:'+name).decode(),contents[name])
         tree=git(p,'ls-tree','-r','--name-only',ref+'^').decode().splitlines()
         for name in ('service-secret.json','auth-session.json','.env','.env.local','private.key'): self.assertNotIn(name,tree)
+    @requires_gitleaks
     def test_snapshot_unborn_head_preserves_branch_and_index(self):
         p=self.base/'unborn'; p.mkdir(); cmd('git','init','-q','-b','main',str(p))
         (p/'한글.txt').write_text('working'); (p/'.env').write_text('secret')
@@ -487,6 +510,7 @@ class KeeperTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError): k.snapshot(p)
                 self.assertEqual(before,inventory(p/'.git')); self.assertEqual(index,(p/'.git/index').read_bytes())
                 self.assertEqual(packed,(p/'.git/packed-refs').read_bytes() if (p/'.git/packed-refs').exists() else None)
+    @requires_gitleaks
     def test_snapshot_empty_index(self):
         p=self.tree('empty-index'); git(p,'rm','--cached','-r','.'); index=Path(k.gout(p,'rev-parse','--absolute-git-dir'))/'index'
         before=hashlib.sha256(index.read_bytes()).hexdigest(); result=k.snapshot(p)

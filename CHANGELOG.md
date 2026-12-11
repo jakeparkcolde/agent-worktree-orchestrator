@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- CI: pin Python 3.13 and install a checksum-verified gitleaks so keeper's
+  secret-scan tests run; `KEEPER_REQUIRE_GITLEAKS=1` fails instead of skipping.
+- Keeper tests that need a real gitleaks scanner skip when it is not installed;
+  tests of the fail-closed missing-scanner path still always run.
+- Reject Jev responses nested deeper than 32 levels explicitly, instead of
+  relying on `json` raising `RecursionError` (no longer raised on Python 3.13).
+
 - Add a time-limited local Jev trial journal and explicit feedback/report commands;
   separate production from smoke, omit request/candidate text and preserve rule actions
   on recording failures. Configured expiry blocks further provider calls.
