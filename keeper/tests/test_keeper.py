@@ -14,7 +14,8 @@ from unittest import mock
 spec=importlib.util.spec_from_file_location('keeper',Path(__file__).resolve().parents[1]/'keeper.py')
 k=importlib.util.module_from_spec(spec); spec.loader.exec_module(k)
 from gitleaks_support import requires_gitleaks
-SCRATCH='/private/tmp/claude-502/keeper-snapshot-limits'
+# Optional parent for test repos (e.g. a sandbox-writable folder); defaults to the system temp dir.
+SCRATCH=os.environ.get('KEEPER_TEST_TMPDIR') or None
 
 def cmd(*args,cwd=None):
     env=os.environ.copy(); env.update(GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',GIT_OPTIONAL_LOCKS='0')
@@ -26,8 +27,8 @@ def git(repo,*args): return cmd('git','-C',str(repo),*args)
 
 class KeeperTests(unittest.TestCase):
     def setUp(self):
-        Path(SCRATCH).mkdir(parents=True,exist_ok=True)
-        self.tmp=tempfile.TemporaryDirectory(dir=SCRATCH); self.base=Path(self.tmp.name)
+        if SCRATCH: Path(SCRATCH).mkdir(parents=True,exist_ok=True)
+        self.tmp=tempfile.TemporaryDirectory(dir=SCRATCH); self.base=Path(self.tmp.name).resolve()
         self.repo=self.base/'repo'; self.repo.mkdir(); self.root=self.base/'workspaces'; (self.root/'repo').mkdir(parents=True)
         registry=self.base/'empty-projects.yaml'; registry.write_text('projects:\n')
         envpatch=mock.patch.dict(os.environ,{'AWO_PROJECTS_FILE':str(registry)}); envpatch.start(); self.addCleanup(envpatch.stop)

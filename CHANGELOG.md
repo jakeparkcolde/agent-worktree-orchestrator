@@ -6,6 +6,8 @@
   secret-scan tests run; `KEEPER_REQUIRE_GITLEAKS=1` fails instead of skipping.
 - Keeper tests that need a real gitleaks scanner skip when it is not installed;
   tests of the fail-closed missing-scanner path still always run.
+- Keeper tests use the system temp dir (or `KEEPER_TEST_TMPDIR`) instead of a
+  hardcoded macOS `/private/tmp/...` path that non-root CI runners cannot create.
 - Reject Jev responses nested deeper than 32 levels explicitly, instead of
   relying on `json` raising `RecursionError` (no longer raised on Python 3.13).
 
