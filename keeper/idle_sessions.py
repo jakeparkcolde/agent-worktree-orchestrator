@@ -83,6 +83,15 @@ AGY_EMPTY_PROMPT_PLACEHOLDERS = frozenset({
     'Review mode: confirm edits and commands (shift+tab to cycle)',
     'Ask before edits (shift+tab to cycle)',
 })
+SCREEN_FOOTER_RE = re.compile(
+    r'^\[hc\]\s+incomplete:'
+    r'|^\s*📌.*(?:│|⚡\s*\d+%|CW:)'
+    r'|^\s*📁.*│.*(?:🔀|📊)'
+    r'|^\s*(?:←\s*for agents\s*·\s*)?\?\s*for shortcuts\b'
+    r'|^\s*⏵+'
+    r'|^\s*[─━═\-]{10,}$'
+)
+CODEX_USAGE_RE = re.compile(r'\b(?:(?:weekly|5h)\s+\d+%\s+left|Context\s+\d+%\s+used)\b')
 UUID_RE = re.compile(
     r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
 )
@@ -457,7 +466,7 @@ def _inspect_screen(
     raw_text: str,
     app: str | None = None,
 ) -> tuple[str, str | None, str | None]:
-    """Strip ANSI, hash text, and check last 25 lines for open prompt / unsent draft.
+    """Strip ANSI and check the last 25 lines for open prompts and unsent drafts.
 
     Returns (clean_text, skip_reason, detail).
     """
@@ -485,6 +494,24 @@ def _inspect_screen(
             break
 
     return clean_text, None, None
+
+
+def _normalize_screen_for_hash(clean_text: str, app: str | None = None) -> str:
+    """Remove only the volatile suffix shared by agent screens, after safety checks."""
+    lines = [line.rstrip() for line in clean_text.splitlines()]
+    while lines:
+        line = lines[-1]
+        # Prompts (including AGY placeholders) can themselves contain mode or usage text.
+        if PROMPT_LINE_RE.match(line):
+            break
+        if line and not (
+            SCREEN_FOOTER_RE.match(line)
+            or '(shift+tab to cycle)' in line
+            or ('·' in line and CODEX_USAGE_RE.search(line))
+        ):
+            break
+        lines.pop()
+    return '\n'.join(lines)
 
 
 def _load_process_table(
@@ -1431,7 +1458,8 @@ def run_close_idle_sessions(
             continue
 
         clean_screen, screen_skip_reason, screen_detail = _inspect_screen(raw_screen, app=app)
-        screen_hash = hashlib.sha256(clean_screen.encode('utf-8')).hexdigest()
+        normalized_screen = _normalize_screen_for_hash(clean_screen, app=app)
+        screen_hash = hashlib.sha256(normalized_screen.encode('utf-8')).hexdigest()
 
         prev_act = activity_state.get(addr)
         recent_screen_change = False

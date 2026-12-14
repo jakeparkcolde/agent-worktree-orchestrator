@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import io
 import json
 import math
@@ -25,6 +26,25 @@ import idle_sessions as idle
 k = idle.k
 
 NOW_TS = 1_800_000_000.0  # Fixed deterministic timestamp for tests
+
+AGY_CONTENT = (
+    '작업 완료\n'
+    '────────────────────────────────────────────────────────────────────\n'
+    '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'
+)
+AGY_SCREEN = AGY_CONTENT + (
+    '\n────────────────────────────────────────────────────────────────────\n'
+    '? for shortcuts                                 auto · Gemini 4 Neon · high\n'
+    '📌 t5z2 · 글래스 앱개발 │ 🤖 Gemini 4 Neon (High) │ CW: 🔋 ░░░░░░░░░░ 0% │ ⚡ 69% / 85% / 100%\n'
+    '📁 smart-glasses-studio │ 🔀 main │ 📊 +0 M2 ?6\n'
+    '[hc] incomplete: older output may be missing\n'
+)
+AGY_REFRESHED = (
+    AGY_SCREEN.replace('69% / 85% / 100%', '12% / 40% / 100%')
+    .replace('+0 M2 ?6', '+3 M9 ?12')
+    .replace('Neon · high', 'Neon · low')
+    .replace('older output may be missing', 'output truncated')
+)
 
 
 def _ms_hours_ago(hours: float) -> int:
@@ -195,6 +215,70 @@ else:
     sys.exit(1)
 """
     return _write_stub_script(mp_script, mp_body), _write_stub_script(sc_script, sc_body)
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+class ScreenHashTests(unittest.TestCase):
+    def test_footer_refresh_preserves_normalized_screen_and_hash(self):
+        codex = (
+            '› Ask Codex to do anything\n\n'
+            '  상태를 3줄로 요약하기 · GPT-6.3-Astra high · 0.177.3 · Context 6% used · weekly 53% left · Studio_base · main\n'
+            '  ← for agents · ? for shortcuts                  ⚠ 1 warning · f2 to view\n'
+            '[hc] incomplete: older output may be missing\n'
+        )
+        claude = (
+            'Done\n❯\n⏵⏵ bypass permissions on (shift+tab to cycle)\n'
+            '📌 worker │ ⚡ 69%\n📁 repo │ 🔀 main │ 📊 +1\n'
+        )
+        cases = (
+            ('antigravity', AGY_SCREEN, AGY_REFRESHED, AGY_CONTENT),
+            ('codex', codex, codex.replace('53%', '41%').replace('1 warning', '2 warnings'),
+             '› Ask Codex to do anything'),
+            ('claude-code', claude, claude.replace('bypass permissions on', 'plan mode on')
+             .replace('69%', '12%').replace('main', 'feature'), 'Done\n❯'),
+        )
+        for app, before, after, expected in cases:
+            with self.subTest(app=app):
+                first = idle._normalize_screen_for_hash(before, app=app)
+                second = idle._normalize_screen_for_hash(after, app=app)
+                self.assertEqual(first, expected)
+                self.assertEqual(second, first)
+                self.assertEqual(_sha256(first), _sha256(second))
+
+    def test_only_recognized_footer_suffix_is_removed(self):
+        for footer in (
+            '📌 worker CW: 15%', '📌 worker ⚡ 42%', '📁 repo │ 📊 +1', '⏵ mode',
+            'plan mode (shift+tab to cycle)', 'GPT · 5h 25% left',
+            'weekly 53% left · main', 'GPT · Context 6% used',
+        ):
+            with self.subTest(footer=footer):
+                screen = f'  body  \n\n>\t\n  ━━━━━━━━━━\n  {footer}\n\n? for shortcuts\n \n'
+                self.assertEqual(idle._normalize_screen_for_hash(screen), '  body\n\n>')
+        for line in ('weekly 53% left', '📁 repo │ notes', '📌 note', '---------', 'Unknown status'):
+            with self.subTest(line=line):
+                screen = f'>\n📌 worker │ ⚡ 50%\n{line}'
+                self.assertEqual(idle._normalize_screen_for_hash(screen + '\n? for shortcuts'), screen)
+
+    def test_drafts_and_modals_remain_visible_to_inspection_and_hash(self):
+        footer = '\n? for shortcuts\n[hc] incomplete: older output may be missing'
+        baseline = idle._normalize_screen_for_hash('Done\n>' + footer)
+        for text, reason in (
+            ('> hello', 'unsent_draft'),
+            ('  ❯ draft (shift+tab to cycle)', 'unsent_draft'),
+            ('› draft · weekly 41% left', 'unsent_draft'),
+            ('>\nAllow once', 'open_prompt'),
+            ('>\nTrust this folder', 'open_prompt'),
+        ):
+            with self.subTest(text=text):
+                clean, skip, _ = idle._inspect_screen(f'Done\n\x1b[32m{text}\x1b[0m{footer}')
+                self.assertEqual(skip, reason)
+                self.assertEqual(clean, f'Done\n{text}{footer}')
+                normalized = idle._normalize_screen_for_hash(clean)
+                self.assertEqual(normalized, f'Done\n{text}')
+                self.assertNotEqual(_sha256(normalized), _sha256(baseline))
 
 
 class IdleSessionsTests(unittest.TestCase):
@@ -1434,6 +1518,41 @@ sys.exit(k.main([
         self.assertEqual(by_addr['t972']['reason'], 'unsent_draft')
         self.assertEqual(by_addr['t973']['reason'], 'unsent_draft')
         self.assertEqual(by_addr['t974']['reason'], 'unsent_draft')
+
+    def test_consecutive_apply_ignores_agy_footer_changes_but_protects_body_changes(self):
+        conv = '13131313-1313-4131-8131-131313131314'
+        self._create_agy_brain(conv)
+        panes = [
+            self._make_pane(addr, fg_pid=pid, fg_argv=['agy', '--conversation', conv])
+            for addr, pid in (('t975', 17005), ('t976', 17006))
+        ]
+        body = '📌 example │ ⚡ 50%\n📁 example │ 🔀 main │ 📊 +1\n'
+        state = {
+            'ls': [ls for ls, _ in panes],
+            'get': {ls['address']: info for ls, info in panes},
+            'read': {'t975': AGY_SCREEN, 't976': body + AGY_SCREEN},
+        }
+        self._set_hc_state(state)
+        kill = mock.Mock()
+        first = self._run(dry_run=False, apply=True, now=NOW_TS - 3 * 3600, kill_fn=kill)
+        self.assertEqual([r['reason'] for r in first['results']], ['below_threshold'] * 2)
+        kill.assert_not_called()
+        activity = self.state_dir / idle.ACTIVITY_STATE_FILENAME
+        before = json.loads(activity.read_text(encoding='utf-8'))
+        self.assertEqual(before['t975']['hash'], _sha256(AGY_CONTENT))
+        self.assertEqual(before['t976']['hash'], _sha256(body + AGY_CONTENT))
+
+        state['read']['t975'] = AGY_REFRESHED
+        state['read']['t976'] = body.replace('50%', '40%').replace('+1', '+2') + AGY_REFRESHED
+        self._set_hc_state(state)
+        second = self._run(dry_run=False, apply=True, kill_fn=kill)
+        results = {r['address']: r for r in second['results']}
+        self.assertEqual(results['t975']['status'], 'closed')
+        self.assertEqual(results['t976']['reason'], 'recent_screen_activity')
+        kill.assert_called_once_with(17005, signal.SIGTERM)
+        after = json.loads(activity.read_text(encoding='utf-8'))
+        self.assertNotEqual(before['t976']['hash'], after['t976']['hash'])
+        self.assertEqual(after['t976']['changed_at'], NOW_TS)
 
     # 16. Ledger cell escaping, inbox-log N/A fallback, consecutive --apply screen change protection
     def test_ledger_escaping_inbox_na_fallback_and_consecutive_apply_screen_change(self):
